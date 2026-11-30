@@ -19,8 +19,8 @@
 
 配置（环境变量或项目根 .env，.env 不进 git）：
     LLM_API_KEY   必填，没有则改写自动关闭
-    LLM_BASE_URL  OpenAI 兼容地址，默认 https://api.deepseek.com/v1
-    LLM_MODEL     默认 deepseek-chat
+    LLM_BASE_URL  OpenAI 兼容地址，默认百炼 https://dashscope.aliyuncs.com/compatible-mode/v1
+    LLM_MODEL     默认 qwen4-max（免费额度），不要用 deepseek-v4.1-flash 这类付费模型
 """
 
 from __future__ import annotations
@@ -46,8 +46,12 @@ if _env_path.exists():
         os.environ.setdefault(k.strip(), v.strip().strip("'\""))
 
 API_KEY = os.environ.get("LLM_API_KEY", "")
-BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com/v1")
-MODEL = os.environ.get("LLM_MODEL", "deepseek-chat")
+BASE_URL = os.environ.get("LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+# 默认走百炼免费额度里的 qwen4-max（1M tokens，2027-02-14 到期）。
+# 不要默认回退到 deepseek-v4.1-flash：那是付费模型，额度一用完就报 Arrearage。
+# 免费额度候选（都需在控制台点「开通」）：qwen4-max / kimi-k3.1-pro /
+# deepseek-v4.1-flash-1017；qwen3.8-max-0902 次日到期，不用。
+MODEL = os.environ.get("LLM_MODEL", "qwen4-max")
 TIMEOUT = 20  # 秒。改写挡在检索前面，超时宁可不改写也不能卡死整条链路
 
 _PROMPT = """你是搜索查询改写器。把用户的中文技术问题改写成 {n} 条适合在技术文档库中检索的查询。

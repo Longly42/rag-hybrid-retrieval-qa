@@ -36,6 +36,7 @@ from src.retrieval.bm25 import tokenize  # noqa: E402，导入tokenize函数
 from src.retrieval.vector import VectorIndex  # noqa: E402，向量检索（模型懒加载，import 本身不重）
 from src.retrieval.fuse import RRFFusion  # noqa: E402，RRF 融合
 from src.retrieval.rerank import Reranker, load_texts  # noqa: E402，cross-encoder 重排
+from src.retrieval.rerank_api import ApiReranker  # noqa: E402，百炼 API 重排（与 Reranker 可互换）
 from src.retrieval.rewrite import API_KEY, QueryRewrite  # noqa: E402，LLM 查询改写
 
 CORPUS = ROOT / "data" / "corpus.jsonl"   #定义语料库文件路径
@@ -112,12 +113,18 @@ def build_retriever(args, rows: list[dict], corpus_path: Path):
         rrf = QueryRewrite(rrf, n=args.rewrite, depth=args.depth)
         print(f"查询改写 开（{args.rewrite} 条变体，LLM key={'已配置' if API_KEY else '未配置→降级为不重写'}）")
 
-    if args.mode == "rrf_rerank":
-        # 正文只建一次，20 条 query 共用同一份 dict；重排要原文字
-        rr = Reranker(rrf, load_texts(corpus_path, with_title=not args.no_title), depth=args.depth)
-        print(f"重排池 {args.depth} 对 → cross-encoder，"
-              f"max_length={rr.max_length} batch={rr.batch_size} "
-              f"标题上下文={'关' if args.no_title else '开'}")
+    if args.mode in ("rrf_rerank", "rrf_rerank_api"):
+        # 正文只建一次，60 条 query 共用同一份 dict；重排要原文字
+        texts = load_texts(corpus_path, with_title=not args.no_title)
+        if args.mode == "rrf_rerank_api":
+            rr = ApiReranker(rrf, texts, depth=args.depth)
+            print(f"API 重排池 {args.depth} 条 → {rr.model}，"
+                  f"标题上下文={'关' if args.no_title else '开'}")
+        else:
+            rr = Reranker(rrf, texts, depth=args.depth)
+            print(f"重排池 {args.depth} 对 → cross-encoder，"
+                  f"max_length={rr.max_length} batch={rr.batch_size} "
+                  f"标题上下文={'关' if args.no_title else '开'}")
         return rr
 
     return rrf
@@ -242,8 +249,10 @@ def main()-> None:
     ap.add_argument("--corpus", default=str(CORPUS), help="语料路径")
     ap.add_argument("--k1", type=float, default=1.5)
     ap.add_argument("--b", type=float, default=0.75)
-    ap.add_argument("--mode", choices=("bm25", "vector", "rrf", "rrf_rerank"), default="bm25",
-                    help="检索模式：纯 BM25 / 纯向量 / 两路 RRF / RRF 后接 cross-encoder 重排")
+    ap.add_argument("--mode", choices=("bm25", "vector", "rrf", "rrf_rerank", "rrf_rerank_api"),
+                    default="bm25",
+                    help="检索模式：纯 BM25 / 纯向量 / 两路 RRF / RRF 后接本地 cross-encoder 重排"
+                         " / RRF 后接百炼 API 重排")
     ap.add_argument("--depth", type=int, default=50,
                     help="RRF 每路取多少条参与融合；rrf_rerank 模式下也是重排池大小")
     ap.add_argument("--no-title", action="store_true",
@@ -271,6 +280,10 @@ def main()-> None:
     sec_of = {r["chunk_id"]: (r["doc_id"], r.get("title_path", "")) for r in rows}
 
     report(evaluate(retriever, items, args.k, sec_of=sec_of), args.k)
+
+    # API 重排降级次数：非 0 说明有 query 退回初筛顺序，指标要打折看
+    if getattr(retriever, "failures", 0):
+        print(f"⚠ API 重排降级 {retriever.failures} 次（这些 query 用的是初筛名次）")
 
 
 if __name__ == "__main__":
