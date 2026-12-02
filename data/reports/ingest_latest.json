@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-11-24T21:56:57+08:00",
+  "generated_at": "2026-12-02T13:30:53+08:00",
   "corpus_file": "E:/workcode/rag-hybrid-retrieval-qa/data/corpus.jsonl",
-  "corpus_sha256": "638177be70a5718309b91f6b438283eedff9c0e379f0ec2740738ced8b819c12",
+  "corpus_sha256": "312eed7301362e3fa450f0622f17eade3c136f1af31dddd0eee8533f4e1c5101",
   "params": {
-    "chunk_max": 600,
+    "chunk_max": 900,
     "chunk_overlap": 90,
     "min_page_chars": 200,
     "min_chunk_chars": 60,
@@ -12,94 +12,94 @@
   },
   "files_scanned": 619,
   "docs": 584,
-  "chunks": 16378,
-  "chars_total": 5683747,
+  "chunks": 16869,
+  "chars_total": 5656409,
   "chars": {
-    "avg": 347,
-    "median": 346,
-    "p90": 593,
-    "max": 615
+    "avg": 335,
+    "median": 204,
+    "p90": 865,
+    "max": 954
   },
-  "code_chunks": 2811,
-  "code_pct": 17,
-  "short_lt120": 3006,
-  "short_pct": 18,
+  "code_chunks": 2220,
+  "code_pct": 13,
+  "short_lt120": 6337,
+  "short_pct": 37,
   "by_format": {
-    "html": 12646,
-    "md": 3732
+    "html": 13997,
+    "md": 2872
   },
   "by_site": {
     "docs.python.org": {
       "docs": 259,
-      "chunks": 9447,
-      "median": 305
-    },
-    "github.com": {
-      "docs": 195,
-      "chunks": 3732,
-      "median": 468
+      "chunks": 10700,
+      "median": 147
     },
     "docs.djangoproject.com": {
       "docs": 130,
-      "chunks": 3199,
-      "median": 299
+      "chunks": 3297,
+      "median": 192
+    },
+    "github.com": {
+      "docs": 195,
+      "chunks": 2872,
+      "median": 546
     }
   },
   "by_section": {
     "library": {
       "docs": 243,
-      "chunks": 9144,
-      "median": 297
+      "chunks": 10466,
+      "median": 144
     },
     "jackfrued__Python-100-Days": {
       "docs": 115,
-      "chunks": 2547,
-      "median": 488
-    },
-    "topics": {
-      "docs": 50,
-      "chunks": 1350,
-      "median": 368
-    },
-    "vuejs-translations__docs-zh-cn": {
-      "docs": 80,
-      "chunks": 1185,
-      "median": 422
+      "chunks": 1933,
+      "median": 602
     },
     "ref": {
       "docs": 25,
-      "chunks": 1021,
-      "median": 184
+      "chunks": 1394,
+      "median": 96
+    },
+    "topics": {
+      "docs": 50,
+      "chunks": 1199,
+      "median": 330
+    },
+    "vuejs-translations__docs-zh-cn": {
+      "docs": 80,
+      "chunks": 939,
+      "median": 471
     },
     "howto": {
       "docs": 23,
-      "chunks": 322,
-      "median": 373
+      "chunks": 275,
+      "median": 321
     },
     "tutorial": {
       "docs": 16,
-      "chunks": 303,
-      "median": 473
+      "chunks": 234,
+      "median": 587
     },
     "intro": {
       "docs": 13,
-      "chunks": 248,
-      "median": 445
+      "chunks": 191,
+      "median": 496
     },
     "internals": {
       "docs": 8,
-      "chunks": 182,
-      "median": 491
+      "chunks": 141,
+      "median": 508
     },
     "faq": {
       "docs": 8,
-      "chunks": 49,
-      "median": 156
+      "chunks": 55,
+      "median": 146
     },
     "misc": {
       "docs": 3,
-      "chunks": 27,
-      "median": 100
+      "chunks": 42,
+      "median": 72
     }
   },
   "skipped_total": 35,

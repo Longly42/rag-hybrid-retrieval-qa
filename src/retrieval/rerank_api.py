@@ -23,18 +23,24 @@ from pathlib import Path
 
 import requests
 
-# 密钥与 .env 的解析只在 rewrite.py 里做一份：两处各写一遍，
-# 迟早出现「改写读到了 key、重排没读到」这种幽灵问题。
-from .rewrite import API_KEY
+# .env 的解析只在 rewrite.py 里做一份（load_env 幂等）。
+# 这里显式调用，而不是靠 import 本模块的副作用 —— 依赖 import 顺序的配置
+# 一旦被谁调换，就会变成「读不到但不报错」，最难查。
+from .rewrite import load_env
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# 百炼的原生接口，不走 OpenAI 兼容层（兼容层没有 rerank 这个端点）
-RERANK_URL = os.environ.get(
-    "RERANK_URL",
-    "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
+load_env()
+
+# 重排单独一套凭据，不与生成的 LLM_API_KEY 共用：
+# 生成可能已经换成智谱，而重排还留在百炼；混用会把 401 伪装成「降级」。
+# 三项都留空 = 没配重排，ApiReranker 会明确声明不可用，退回初筛名次。
+RERANK_API_KEY = os.environ.get("RERANK_API_KEY", "")
+# 智谱没有 text-rerank 服务，所以默认端点仍是百炼的（充值后可用）
+RERANK_URL = os.environ.get("RERANK_URL") or (
+    "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
 )
-RERANK_MODEL = os.environ.get("RERANK_MODEL", "qwen3.7-text-rerank")
+RERANK_MODEL = os.environ.get("RERANK_MODEL") or "qwen3.7-text-rerank"
 TIMEOUT = 30          # 秒。50 条候选实测 0.6s，30s 是留给网络抖动的余量
 MAX_DOCS = 50         # 单次请求的候选上限，与本地重排的 depth 对齐
 
@@ -52,8 +58,16 @@ class ApiReranker:
         self.url = url
         self.timeout = timeout
         self.failures = 0        # 降级次数，评测结束时看一眼就知道 API 稳不稳
+        self.first_error = None  # 首次失败原因，原来异常被吞掉，只能看到「降级 N 次」
+        self.enabled = bool(RERANK_API_KEY)
+        if not self.enabled:
+            # 与其在 120 条查询里静默降级 120 次，不如开局就说清楚
+            print("⚠ 未配置 RERANK_API_KEY：API 重排不可用，"
+                  "将按初筛名次录取。检索对比请改用 --mode rrf_rerank（本地重排，免费）")
 
     def search(self, query: str, k: int = 5) -> list[tuple[str, float]]:
+        if not self.enabled:
+            return self.base.search(query, k)
         d = max(k, self.depth)       # 同本地重排：池子不能比 k 还小
         cand = self.base.search(query, min(d, MAX_DOCS))
         if not cand:
@@ -70,10 +84,11 @@ class ApiReranker:
         if not docs:
             return []
 
+        resp = None
         try:
             resp = requests.post(
                 self.url,
-                headers={"Authorization": f"Bearer {API_KEY}",
+                headers={"Authorization": f"Bearer {RERANK_API_KEY}",
                          "Content-Type": "application/json"},
                 json={
                     "model": self.model,
@@ -87,6 +102,12 @@ class ApiReranker:
             results = resp.json()["output"]["results"]
             return [(cids[r["index"]], float(r["relevance_score"]))
                     for r in results[:k]]
-        except Exception:
+        except Exception as e:
             self.failures += 1
+            if self.first_error is None:
+                # 留第一条的完整原因：欠费/401/端点写错，光标「降级 N 次」是查不出来的
+                detail = f"{type(e).__name__}: {e}"
+                if resp is not None:
+                    detail += f" | HTTP {resp.status_code} {resp.text[:160]}"
+                self.first_error = detail
             return cand[:k]      # 评委缺席：按预赛名次录取

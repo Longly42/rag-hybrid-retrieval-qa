@@ -19,8 +19,12 @@
 
 配置（环境变量或项目根 .env，.env 不进 git）：
     LLM_API_KEY   必填，没有则改写自动关闭
-    LLM_BASE_URL  OpenAI 兼容地址，默认百炼 https://dashscope.aliyuncs.com/compatible-mode/v1
-    LLM_MODEL     默认 qwen4-max（免费额度），不要用 deepseek-v4.1-flash 这类付费模型
+    LLM_BASE_URL  OpenAI 兼容地址，默认智谱 https://open.bigmodel.cn/api/paas/v4
+    LLM_MODEL     默认 glm-5.3-flashx（智谱，3000 万免费 token）
+
+    这一组变量是「生成 + 改写」共用的唯一配置源：src/generate/answer.py 直接
+    从这里 import，改供应商只改 .env，不动代码。重排不在这里配 —— 它有自己
+    的 RERANK_* 三个变量（见 rerank_api.py），因为供应商往往不是同一家。
 """
 
 from __future__ import annotations
@@ -34,24 +38,33 @@ import requests
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# .env 解析：只支持 KEY=VALUE 与 # 注释，不引入 python-dotenv 依赖。
-# 值里的引号剥掉；已有环境变量优先级高于 .env（方便临时覆盖）。
-_env_path = ROOT / ".env"
-if _env_path.exists():
-    for line in _env_path.read_text(encoding="utf-8").splitlines():
+
+def load_env() -> None:
+    """把项目根 .env 灌进 os.environ（幂等，已有环境变量优先）。
+
+    抽成函数是为了让 rerank_api.py 也能调用：它原来靠 import 本模块产生副作用
+    来触发解析，一旦哪天它不再 import 这里的 API_KEY，配置就会变成「读不到但不报错」。
+    显式调用比依赖 import 顺序稳。
+
+    只支持 KEY=VALUE 与 # 注释，不引入 python-dotenv 依赖。
+    值里的引号剥掉；已有环境变量优先级高于 .env（方便临时覆盖）。
+    """
+    path = ROOT / ".env"
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, _, v = line.partition("=")
         os.environ.setdefault(k.strip(), v.strip().strip("'\""))
 
+
+load_env()
+
 API_KEY = os.environ.get("LLM_API_KEY", "")
-BASE_URL = os.environ.get("LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
-# 默认走百炼免费额度里的 qwen4-max（1M tokens，2027-02-14 到期）。
-# 不要默认回退到 deepseek-v4.1-flash：那是付费模型，额度一用完就报 Arrearage。
-# 免费额度候选（都需在控制台点「开通」）：qwen4-max / kimi-k3.1-pro /
-# deepseek-v4.1-flash-1017；qwen3.8-max-0902 次日到期，不用。
-MODEL = os.environ.get("LLM_MODEL", "qwen4-max")
+BASE_URL = os.environ.get("LLM_BASE_URL", "https://open.bigmodel.cn/api/paas/v4")
+MODEL = os.environ.get("LLM_MODEL", "glm-5.3-flashx")
 TIMEOUT = 20  # 秒。改写挡在检索前面，超时宁可不改写也不能卡死整条链路
 
 _PROMPT = """你是搜索查询改写器。把用户的中文技术问题改写成 {n} 条适合在技术文档库中检索的查询。

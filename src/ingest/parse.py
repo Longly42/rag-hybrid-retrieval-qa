@@ -63,10 +63,10 @@ OUT_FILE = ROOT / "data" / "corpus.jsonl"
 MANIFEST_FILE = ROOT / "data" / "manifest.jsonl"
 
 # ---------- 切分参数 ----------
-CHUNK_MAX = 600        # 单 chunk 字符上限
+CHUNK_MAX = 900        # 单 chunk 字符上限（600→900：600 会把大量小节的说明切到隔壁块）
 CHUNK_OVERLAP = 90     # 相邻 chunk 字符重叠数
 MIN_PAGE_CHARS = 200   # 整页正文短于此 → 丢弃（原 300 略微放宽）
-MIN_CHUNK_CHARS = 60   # 单块短于此 → 丢弃
+MIN_CHUNK_CHARS = 60   # 单块短于此 → 不再丢弃，而是并进同小节相邻块（见 merge_fragments）
 CODE_MAX = 1500        # 代码块超过此长度 → 按行折开
 
 # ---------- 目录页判定参数 ----------
@@ -522,6 +522,32 @@ def tail_overlap(pieces: list[tuple[str, str]], limit: int) -> list[tuple[str, s
         acc += len(text)
     return tail
 
+def merge_fragments(chunks: list[str]) -> list[str]:
+    """把同小节里的碎片并进相邻块，而不是整块丢掉。
+
+    为什么改：原来短于 MIN_CHUNK_CHARS 的块直接丢弃，但参考资料里
+    「一行函数签名 + 一句说明」恰恰是 identifier 类问题最常见的答案位置，
+    丢掉等于人为制造召回缺口（60 题评测里 chunk 级 0.6167 vs 节级 0.9333
+    的缺口，一部分就来自这种被切碎、而不是没覆盖的情况）。
+
+    合并只在本函数内进行，而 pack() 是按 title_path 分组调用的，
+    所以合并范围天然限制在同一小节内，不会把两个不相干的小节拼在一起。
+
+    允许合并后略微超过 CHUNK_MAX：碎片只有几十字，宁可某块多几十字，
+    也好过把一个孤立的说明句单独留成一块 —— 那种块几乎召不回来。
+    """
+    if not chunks:
+        return []
+    out = [chunks[0]]
+    for c in chunks[1:]:
+        # 两种碎片都要处理：前一块太小（把当前块并回去）、当前块太小（并进前一块）
+        if len(out[-1]) < MIN_CHUNK_CHARS or len(c) < MIN_CHUNK_CHARS:
+            out[-1] = out[-1] + "\n" + c
+            continue
+        out.append(c)
+    return out
+
+
 def pack(pieces: list[tuple[str, str]]) -> list[str]:
     """打包成多个 chunk。"""
     chunks: list[str] = []
@@ -558,7 +584,7 @@ def pack(pieces: list[tuple[str, str]]) -> list[str]:
             cur.append((k, u))
             size += len(u)
     flush()
-    return [c for c in chunks if len(c) >= MIN_CHUNK_CHARS]
+    return merge_fragments(chunks)
 
 # ---------------- 主流程---------------
 

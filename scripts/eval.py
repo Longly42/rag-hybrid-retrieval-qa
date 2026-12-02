@@ -284,6 +284,9 @@ def main()-> None:
     # API 重排降级次数：非 0 说明有 query 退回初筛顺序，指标要打折看
     if getattr(retriever, "failures", 0):
         print(f"⚠ API 重排降级 {retriever.failures} 次（这些 query 用的是初筛名次）")
+        reason = getattr(retriever, "first_error", None)
+        if reason:
+            print(f"  首个失败原因：{reason}")
 
 
 if __name__ == "__main__":

@@ -29,7 +29,8 @@ from .context import Assembled
 # 密钥、端点、模型名的解析只在 rewrite.py 里做一份（那边已经处理了 .env）
 from ..retrieval.rewrite import API_KEY, BASE_URL, MODEL
 
-MAX_TOKENS = 1200         # 技术问答答案通常 300~600 字；900 实测会截断长答案
+MAX_TOKENS = 2000         # 技术问答答案通常 300~600 字；glm-5.3-flashx 带思考链，
+                          # reasoning 会先吃掉 200~700 token，所以从 1200 放宽到 2000
 TEMPERATURE = 0.25        # 不求创意，只求贴着材料说话；0 有时会让模型过度保守
 TIMEOUT = 60              # 秒。qwen4-max 实测 4~8s，60 是网络抖动的余量
 REFUSAL_MARK = "文档中未涉及"
@@ -104,9 +105,18 @@ def generate(asm: Assembled, model: str = MODEL, temperature: float = TEMPERATUR
         choice = resp.json()["choices"][0]
         text = (choice["message"]["content"] or "").strip()
         finish = choice.get("finish_reason")
+        reasoning = choice["message"].get("reasoning_content") or ""
     except Exception as e:                      # 网络 / 额度 / 结构异常：降级不抛
         return Answer(latency_ms=(time.perf_counter() - t0) * 1000, model=model,
                       error=f"{type(e).__name__}: {e}", assembled=asm)
+
+    if not text:
+        # 带思考链的模型专用坑：max_tokens 被 reasoning 吃满时 content 是空字符串。
+        # 不单独判的话会得到一个「0 引用、不拒答」的静默空答案，指标里看不出来。
+        return Answer(latency_ms=(time.perf_counter() - t0) * 1000, model=model,
+                      error=f"空答案：finish={finish}，思考 {len(reasoning)} 字"
+                            f"（max_tokens={max_tokens}）",
+                      finish_reason=finish, assembled=asm)
 
     cites, invalid = parse_citations(text, set(asm.by_index))
     return Answer(

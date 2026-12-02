@@ -43,8 +43,9 @@ EVAL = ROOT / "data" / "eval" / "qa.jsonl"
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="生成层评测：引用命中率 / 引用合法率 / 延迟")
-    ap.add_argument("--mode", default="rrf_rerank_api",
-                    choices=("bm25", "vector", "rrf", "rrf_rerank", "rrf_rerank_api"))
+    ap.add_argument("--mode", default="rrf_rerank",
+                    choices=("bm25", "vector", "rrf", "rrf_rerank", "rrf_rerank_api"),
+                    help="rrf_rerank_api 需要 RERANK_API_KEY，没配时会降级为初筛名次")
     ap.add_argument("--eval", default=str(EVAL))
     ap.add_argument("--limit", type=int, default=0, help="只跑前 N 题（试跑用）")
     ap.add_argument("--n", type=int, default=5, help="拼装最多放几条")

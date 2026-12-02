@@ -34,15 +34,16 @@ CORPUS = ROOT / "data" / "corpus.jsonl"
 def main() -> None:
     ap = argparse.ArgumentParser(description="端到端问答：检索 → 拼装 → 生成")
     ap.add_argument("query", help="用户问题")
-    ap.add_argument("--mode", default="rrf_rerank_api",
-                    choices=("bm25", "vector", "rrf", "rrf_rerank", "rrf_rerank_api"))
+    ap.add_argument("--mode", default="rrf_rerank",
+                    choices=("bm25", "vector", "rrf", "rrf_rerank", "rrf_rerank_api"),
+                    help="rrf_rerank_api 需要 RERANK_API_KEY，没配时会降级为初筛名次")
     ap.add_argument("-k", type=int, default=5, help="检索取几条")
     ap.add_argument("--n", type=int, default=5, help="拼装最多放几条")
     ap.add_argument("--budget", type=int, default=6000, help="prompt token 预算")
     ap.add_argument("--rewrite", type=int, default=0, help="查询改写变体数，0=关")
     ap.add_argument("--prompt", action="store_true", help="同时打印拼好的 prompt")
     ap.add_argument("--temperature", type=float, default=None)
-    ap.add_argument("--max-tokens", type=int, default=None, help="答案 token 上限，默认 1200")
+    ap.add_argument("--max-tokens", type=int, default=None, help="答案 token 上限，默认 2000")
     args = ap.parse_args()
 
     ns = SimpleNamespace(mode=args.mode, k1=1.5, b=0.75, depth=50, rrf_k=60,
