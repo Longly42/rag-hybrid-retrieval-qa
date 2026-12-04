@@ -29,11 +29,12 @@ from .context import Assembled
 # 密钥、端点、模型名的解析只在 rewrite.py 里做一份（那边已经处理了 .env）
 from ..retrieval.rewrite import API_KEY, BASE_URL, MODEL
 
-MAX_TOKENS = 2000         # 技术问答答案通常 300~600 字；glm-5.3-flashx 带思考链，
-                          # reasoning 会先吃掉 200~700 token，所以从 1200 放宽到 2000
+MAX_TOKENS = 2000         # 技术问答答案通常 300~600 字；qwen4-max / glm 都会带
+                          # 一段思考，推理 token 也吃这个额度，所以留 2000 余量
 TEMPERATURE = 0.25        # 不求创意，只求贴着材料说话；0 有时会让模型过度保守
-TIMEOUT = 60              # 秒。qwen4-max 实测 4~8s，60 是网络抖动的余量
+TIMEOUT = 60              # 秒。qwen4-max 实测 2~8s，60 是网络抖动的余量
 REFUSAL_MARK = "文档中未涉及"
+REFUSAL_HEAD = 60         # 拒答话术必须出现在开头 60 字内才算拒答，理由见下
 
 _CITE = re.compile(r"\[(\d{1,2})\]")
 
@@ -123,8 +124,14 @@ def generate(asm: Assembled, model: str = MODEL, temperature: float = TEMPERATUR
         text=text,
         citations=cites,
         invalid=invalid,
-        # 有引用就不算拒答：模型偶尔会一边给答案一边说「材料未涉及…但」，按引用优先判
-        refused=(REFUSAL_MARK in text and not cites),
+        # 判定口径（2026-12-04 改）：话术出现在开头即算拒答，不再要求零引用。
+        # 原来的「有引用就不算拒答」在负样本上会误判 —— 模型答的是
+        # 「文档中未涉及。材料仅包含 Vue 异步组件 [1][2]…没有 Go 的 context 内容」，
+        # 这既拒了答又说明了为什么拒，比光秃秃一句「未涉及」对用户更有用，
+        # 却因为引用了材料被判成硬答（12 条里 7 条全中这个坑）。
+        # 加「开头 60 字」的位置约束，是为了堵住反例：先正经答一大段，
+        # 末尾再补一句「文档中未涉及」来骗过判定。
+        refused=(REFUSAL_MARK in text[:REFUSAL_HEAD]),
         latency_ms=(time.perf_counter() - t0) * 1000,
         model=model,
         finish_reason=finish,

@@ -67,9 +67,12 @@ def load_eval(path: Path) ->list[dict]:
             for field in ("qid", "query", "relevant"):   #遍历评测集数据中的每个字段
                 if field not in r:   #如果字段不存在，则抛出异常
                     sys.exit(f"第 {ln} 行缺少字段 {field}")
-            if not r["relevant"]:
-                # 分母为 0 的 Recall 没有意义，留到运行时除零更难查
-                sys.exit(f"{r['qid']} 的 relevant 是空的，这条没法算 Recall")
+            if not r["relevant"] and not r.get("negative"):
+                # 空 relevant 只有一种合法情形：明确标了 negative 的负样本。
+                # 没标 negative 却留空，多半是标注漏了 —— 那种题 Recall 恒为 0，
+                # 看起来像「检索没找到」，实际是标注坏了，必须拦在开跑之前。
+                sys.exit(f"{r['qid']} 的 relevant 是空的，又没有标 negative："
+                         f"这条没法算 Recall，请确认是不是漏标")
             items.append(r)   #将评测集数据添加到列表中
 
     qids = [r["qid"] for r in items]   #获取评测集数据中的qid字段
@@ -266,6 +269,16 @@ def main()-> None:
 
     corpus_path = Path(args.corpus)  #获取语料路径
     items = load_eval(Path(args.eval)) #获取评测集数据
+
+    # 负样本（negative=true，relevant 为空）没有分母，Recall/MRR 在数学上算不了。
+    # 它们不进这张表 —— 拒答能力是生成层的事，由 eval_gen.py 单独量。
+    # 如果把它们当「未命中」混进来，Recall 会被平白拉低，而且拉低多少取决于
+    # 负样本的比例，跟检索器好坏无关，指标就失去可比性了。
+    neg = [it for it in items if it.get("negative")]   #负样本
+    items = [it for it in items if not it.get("negative")]   #参与 Recall 的正样本
+    if neg:
+        print(f"跳过 {len(neg)} 条负样本（无 gold，不参与 Recall/MRR）")
+
     rows = load_corpus(corpus_path)   #获取语料库数据
 
     retriever = build_retriever(args, rows, corpus_path)
