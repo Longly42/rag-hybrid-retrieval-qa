@@ -1,0 +1,322 @@
+"""HTTP 层：把 stream_answer() 的事件推成 SSE。
+
+为什么用 StreamingResponse 而不是 WebSocket：
+    单向、一问一答、客户端不需要中途再发东西。SSE 走的是普通 HTTP，
+    不需要协议升级，浏览器原生 EventSource 就能消费，反向代理也认得。
+    WebSocket 要处理握手、心跳帧、重连逻辑，在这个场景里全是纯负担。
+
+为什么同时留 GET 和 POST 两个入口：
+    EventSource 只支持 GET、不能带请求体、不能加自定义头 —— 这是它的硬限制，
+    不是本项目的取舍。所以 GET /ask?q=... 留给 EventSource 和 curl 冒烟；
+    多轮对话必须带 history，塞不进 URL，只能 POST + fetch 读流。
+    两条路调同一个生成器，行为必须一致，否则换个调用方式结果就变。
+
+为什么模型要在 lifespan 里建一次：
+    向量模型首次加载约 10 秒，cross-encoder 再几秒。如果每个请求都建一遍，
+    服务刚起来那十秒所有请求都会超时，并发两个还会重复吃显存。
+    放进 lifespan，启动付一次代价，之后每个请求只做检索（0.25~0.8s）。
+
+为什么先推一个注释行：
+    SSE 里以 ":" 开头的是注释，浏览器不派发事件，但字节会立刻到。
+    检索那 0.25~0.8s 一个事件都没有，某些代理会判定连接空闲直接掐掉。
+    先发 ": connected" 把连接坐实，比事后补心跳便宜得多。
+
+为什么前端页面单独放到 web/index.html：
+    塞进 Python 三引号字符串里改一次要重启服务，还会撞上转义和花括号。
+    现在每次请求现读文件，改完刷新浏览器就生效。副作用是改了 HTML 不用重启。
+
+一个本文件不解决、但必须知道的风险：
+    生成器是同步的，FastAPI 会把它丢进线程池。同一时刻两个请求会抢同一个
+    向量模型和同一块显存。开发时 --workers 1 无所谓，上线要加信号量或队列。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from collections import Counter, defaultdict
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from scripts.eval import build_retriever  # noqa: E402，检索器组装只此一处
+from scripts.search import load_corpus  # noqa: E402
+from src.generate.context import ChunkStore, ContextBuilder  # noqa: E402
+from src.generate.stream import Event, stream_answer  # noqa: E402
+
+CORPUS = ROOT / "data" / "corpus.jsonl"
+EVAL = ROOT / "data" / "eval" / "qa.jsonl"
+WEB = ROOT / "web" / "index.html"
+MODE = "rrf_rerank"
+MAX_N = 10          # 拼装条数上限：再多就混噪音，还容易撑爆 6000 token 预算
+
+# nginx 默认会把上游的响应攒满一个 buffer 才转发，SSE 到那儿就变成
+# 「等 8 秒然后一次性刷出来」，跟不流式没区别。X-Accel-Buffering 是关掉它的开关。
+SSE_HEADERS = {
+    "Cache-Control": "no-cache, no-transform",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+# 指代标记：命中才把上一问拼进检索 query，见下面的 retrieval_query()
+LOOKBACK_MARKS = ("那", "它", "这个", "那个", "上面", "刚才", "前一步", "接着", "还有")
+
+
+# ---------------- 知识库画像 ----------------
+# 给左侧面板用。全部从语料现算，不写死数字 —— 语料重切一次，
+# 这里的手写常量就会变成谎话，而面板正是用来让人相信系统知道自己有什么的。
+def classify(doc_id: str) -> str:
+    if doc_id.startswith("docs.python.org"):
+        return "tutorial" if "/tutorial/" in doc_id else "library"
+    if doc_id.startswith("docs.djangoproject.com"):
+        return "django"
+    if "vuejs" in doc_id:
+        return "vue"
+    return "days"
+
+
+# (key, 显示名, 一句话描述, 色标)  顺序就是面板里的展示顺序
+SOURCE_META = [
+    ("library",  "Python 标准库", "docs.python.org 中文版", "#378ADD"),
+    ("django",   "Django 5.2",   "docs.djangoproject.com 中文文档", "#0F6E56"),
+    ("vue",      "Vue 3",        "vuejs-translations 中文文档", "#639922"),
+    ("days",     "Python-100-Days", "GitHub 实战教程（含 Django 商业项目）", "#BA7517"),
+    ("tutorial", "Python 官方教程", "docs.python.org 入门教程", "#7F77DD"),
+]
+
+KIND_LABEL = {"concept": "概念", "symptom": "报错排查",
+              "identifier": "配置项", "howto": "怎么做"}
+
+
+def short_topic(t: str) -> str:
+    """标题压成标签：'os --- 多种操作系统接口' -> 'os'。
+
+    这里只做结构切分，**不按字数硬截** —— 中文标题截在字中间（「编写你的第一个
+    Djang…」）比长一点更难看。真正的视觉截断交给前端 CSS 的 text-overflow，
+    悬停还能看全称。只在极端长度（24 字以上）才兜底截一下。
+    """
+    t = t.split("---")[0].split("——")[0].strip() or t
+    return t if len(t) <= 24 else t[:24] + "…"
+
+
+def load_examples(eval_path: Path, per_kind: int = 2) -> list[dict]:
+    """示例问题直接从评测集里取 —— 这些题是真跑过指标的，不是编的漂亮话。"""
+    buckets: dict[str, list[str]] = defaultdict(list)
+    with eval_path.open(encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            r = json.loads(line)
+            if r.get("negative"):       # 负样本是「库里没答案」的题，别当示例
+                continue
+            k = r.get("kind", "")
+            if len(buckets[k]) < per_kind:
+                buckets[k].append(r.get("query", ""))
+    out: list[dict] = []
+    for k in ("symptom", "concept", "identifier", "howto"):
+        for q in buckets.get(k, []):
+            out.append({"kind": k, "label": KIND_LABEL.get(k, k), "q": q})
+    return out
+
+
+def build_corpus_stats(corpus_path: Path, eval_path: Path) -> dict:
+    chunks: Counter = Counter()
+    docs: dict[str, set] = defaultdict(set)
+    topics: dict[str, Counter] = defaultdict(Counter)
+
+    with corpus_path.open(encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            r = json.loads(line)
+            did = r.get("doc_id", "")
+            key = classify(did)
+            chunks[key] += 1
+            docs[key].add(did)
+            tp = (r.get("title_path") or "").split(">")[0].strip()
+            if tp:
+                topics[key][short_topic(tp)] += 1
+
+    sources = [
+        {"key": key, "name": name, "desc": desc, "color": color,
+         "docs": len(docs[key]), "chunks": chunks[key],
+         "topics": [t for t, _ in topics[key].most_common(6)]}
+        for key, name, desc, color in SOURCE_META if chunks.get(key)
+    ]
+    return {
+        "total_docs": sum(len(v) for v in docs.values()),
+        "total_chunks": sum(chunks.values()),
+        "sources": sources,
+        "examples": load_examples(eval_path),
+    }
+
+
+# ---------------- 多轮：检索 query 的指代处理 ----------------
+def retrieval_query(q: str, history: list[dict]) -> str:
+    """短问题 + 指代标记时，把上一问拼进来再检索。
+
+    为什么不调 LLM 做指代消解：
+        rewrite.py 那条路一次 5 秒（见 experiments.md），多轮里每问都加 5 秒，
+        体验直接崩。这里是零成本启发式：只在「确实像接着上一句问」时拼，
+        拼错了顶多检索偏一点，不会比现在更糟。
+    为什么门限是 20 字：
+        长问题一般自带完整主语，再拼上一问反而稀释 BM25 的 IDF。
+    """
+    if not history or len(q) > 20:
+        return q
+    if not any(w in q for w in LOOKBACK_MARKS):
+        return q
+    prev = [m.get("content", "") for m in history
+            if m.get("role") == "user" and m.get("content")]
+    if not prev:
+        return q
+    return f"{prev[-1]} {q}"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    ns = SimpleNamespace(mode=MODE, k1=1.5, b=0.75, depth=50, rrf_k=60,
+                         rebuild=False, rewrite=0, no_title=False)
+    t0 = time.perf_counter()
+    rows = load_corpus(CORPUS)
+    app.state.store = ChunkStore(CORPUS)
+    app.state.retriever = build_retriever(ns, rows, CORPUS)
+    # 预热：把这十秒从「第一个用户」挪到「服务启动」
+    app.state.retriever.search("预热", 1)
+    app.state.corpus_stats = build_corpus_stats(CORPUS, EVAL)
+    app.state.warm_ms = (time.perf_counter() - t0) * 1000
+    st = app.state.corpus_stats
+    print(f"[serve] 就绪 {app.state.warm_ms / 1000:.1f}s · "
+          f"{st['total_docs']} 篇 / {st['total_chunks']} 块 · "
+          f"{len(st['sources'])} 个源 · 模式 {MODE}", flush=True)
+    yield
+    print("[serve] 退出", flush=True)
+
+
+app = FastAPI(title="RAG 文档问答", lifespan=lifespan)
+
+# 本地开发全放开；上线要收紧成具体域，否则任何网页都能借用户浏览器打这个接口
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
+
+def event_lines(q: str, n: int, thinking: bool, history: list[dict] | None = None):
+    """一次问答 -> SSE 文本行。同步生成器，FastAPI 会自动丢进线程池。"""
+    # 先占住连接，见模块开头「为什么先推一个注释行」
+    yield ": connected\n\n"
+
+    retriever = app.state.retriever
+    try:
+        rq = retrieval_query(q, history or [])
+        hits = retriever.search(rq, max(n, 5))
+        # builder 很轻（只持有 store 引用），按请求新建才能支持运行时改 n
+        asm = ContextBuilder(app.state.store, n=n).build(q, hits, history=history)
+    except Exception as e:
+        # 检索阶段出错时 stream_answer 还没启动，得在这里自己造 error 事件
+        yield Event("error", {
+            "stage": "retrieve",
+            "message": f"{type(e).__name__}: {e}",
+            "partial": "", "interrupted": None, "thinking_chars": 0,
+            "finish_reason": None, "t_ms": 0.0,
+        }).sse()
+        return
+
+    # 检索 query 和原问题不一样时告诉前端一声，方便排查「为什么召回的是这几条」
+    if rq != q:
+        yield Event("meta", {"retrieval_query": rq,
+                             "note": "短问题含指代，已拼接上一问做检索"}).sse()
+
+    for ev in stream_answer(asm, emit_thinking=thinking):
+        yield ev.sse()
+
+
+@app.get("/health")
+def health():
+    """给前端和运维用的探针。warm_ms 能看出这次启动是不是又慢回去了。"""
+    return {"ok": True, "chunks": len(app.state.store),
+            "warm_ms": round(app.state.warm_ms, 1), "mode": MODE}
+
+
+@app.get("/corpus")
+def corpus():
+    """知识库画像：左侧面板的全部数据来源。启动时算一次，之后只读。"""
+    return app.state.corpus_stats
+
+
+@app.get("/ask")
+def ask_get(q: str, n: int = 5, thinking: bool = True):
+    """给 EventSource / curl 用。它带不了请求体，所以这一路只能单轮。"""
+    q = q.strip()
+    if not q:
+        raise HTTPException(400, "q 不能为空")
+    return StreamingResponse(
+        event_lines(q, max(1, min(n, MAX_N)), thinking),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
+
+
+class MsgIn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field("", max_length=8000)
+
+
+class AskIn(BaseModel):
+    # 2000 字上限不是拍脑袋：prompt 预算 6000 token，问题超过这个长度
+    # 就把证据挤出去了，最后答得差还找不到原因
+    q: str = Field(..., min_length=1, max_length=2000)
+    n: int = Field(5, ge=1, le=MAX_N)
+    thinking: bool = True
+    # 20 条上限兜底：ContextBuilder 只取最后 4 条，但别让请求体无限大
+    history: list[MsgIn] = Field(default_factory=list, max_length=20)
+
+
+@app.post("/ask")
+def ask_post(body: AskIn):
+    """多轮走这条：history 塞进 body，长问题也不怕把 URL 撑爆。"""
+    return StreamingResponse(
+        event_lines(body.q.strip(), body.n, body.thinking,
+                    [m.model_dump() for m in body.history]),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    if not WEB.exists():
+        raise HTTPException(500, f"缺少前端页面：{WEB}")
+    # 每次现读：改完 HTML 刷新浏览器就生效，不用重启服务
+    return HTMLResponse(WEB.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    ap = argparse.ArgumentParser(description="RAG 问答 HTTP 服务（SSE）")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--mode", default="rrf_rerank",
+                    choices=("bm25", "vector", "rrf", "rrf_rerank", "rrf_rerank_api"))
+    args = ap.parse_args()
+
+    MODE = args.mode
+    print(f"[serve] http://{args.host}:{args.port}  （模式 {MODE}）", flush=True)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")

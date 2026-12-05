@@ -18,3 +18,8 @@ sentence-transformers
 #     https://mirrors.aliyun.com/pytorch-wheels/cu128/torch-2.9.1%2Bcu128-cp312-cp312-win_amd64.whl
 #   pip install --no-deps torch.whl
 # 装完必须跑一遍 scripts/check_env.py，四条全过才算环境就位。
+
+# ---------- HTTP 服务 ----------
+# SSE 只需要这两个，不需要 websockets（不需要协议升级，也不做双向通信）
+fastapi
+uvicorn
