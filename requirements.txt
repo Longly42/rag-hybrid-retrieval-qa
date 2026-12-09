@@ -23,3 +23,8 @@ sentence-transformers
 # SSE 只需要这两个，不需要 websockets（不需要协议升级，也不做双向通信）
 fastapi
 uvicorn
+
+# ---------- MySQL 数据层 ----------
+# 纯 Python 驱动，Windows 上不需要 MSVC 工具链。
+# 只用于会话/消息/语料元数据/问答日志，检索主路径仍走本地文件。
+pymysql

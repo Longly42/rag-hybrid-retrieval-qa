@@ -76,6 +76,16 @@
   .ex:hover { border-color: var(--line-2); background: #fdfdfb; }
   .ex em { font-style: normal; color: var(--ink-3); font-size: 11px; display: block; }
 
+  .sess {
+    display: block; width: 100%; text-align: left; cursor: pointer;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 10px; margin-bottom: 5px; font: inherit; font-size: 12px;
+    color: var(--ink-2); line-height: 1.45;
+  }
+  .sess:hover { border-color: var(--line-2); }
+  .sess.active { border-color: #85b7eb; background: var(--accent-soft); color: #0c447c; }
+  .sess span { display: block; font-size: 11px; color: var(--ink-3); }
+
   .note {
     margin-top: 20px; font-size: 11.5px; color: var(--ink-3); line-height: 1.6;
     border-top: 1px solid var(--line); padding-top: 14px;
@@ -179,6 +189,9 @@
     <div class="sec-title">知识库包含</div>
     <div id="sources"></div>
 
+    <div class="sec-title" id="sess-title">历史会话</div>
+    <div id="sessions"></div>
+
     <div class="sec-title">可以这样问</div>
     <div id="examples"></div>
 
@@ -190,8 +203,8 @@
 
   <main class="chat">
     <div class="chat-head">
-      <b>对话</b>
-      <button class="ghost" id="clear">清空</button>
+      <b id="chat-title">对话</b>
+      <button class="ghost" id="clear">新会话</button>
     </div>
 
     <div class="msgs" id="msgs">
@@ -220,6 +233,75 @@ const $ = id => document.getElementById(id);
 const inner = $("inner"), msgs = $("msgs"), qEl = $("q"), goEl = $("go");
 let busy = false;
 let messages = [];          // {role, text} 只存纯文本，用于构造下一轮 history
+let sessionId = localStorage.getItem("rag_session") || null;  // MySQL 会话的 public_id
+let dbOn = false;           // 服务端 MySQL 可用时才走持久化
+
+/* ---------- 会话（MySQL 持久化）---------- */
+async function newSession() {
+  const r = await fetch("/session", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ first_q: "" }),
+  });
+  if (!r.ok) throw new Error("建会话失败 HTTP " + r.status);
+  const d = await r.json();
+  sessionId = d.public_id;
+  localStorage.setItem("rag_session", sessionId);
+  await loadSessions();
+  return sessionId;
+}
+
+async function loadSessions() {
+  const box = $("sessions");
+  if (!dbOn) { $("sess-title").style.display = "none"; box.innerHTML = ""; return; }
+  let list;
+  try {
+    list = await (await fetch("/sessions")).json();
+  } catch (e) { return; }
+  box.innerHTML = list.map(s => `
+    <button class="sess ${s.public_id === sessionId ? "active" : ""}" data-pid="${esc(s.public_id)}">
+      ${esc(s.title || "（未命名会话）")}
+      <span>${s.message_count} 条 · ${esc((s.updated_at || "").slice(5, 16))}</span>
+    </button>`).join("");
+  box.querySelectorAll(".sess").forEach(b => {
+    b.addEventListener("click", () => switchSession(b.dataset.pid));
+  });
+}
+
+async function switchSession(pid) {
+  if (busy || pid === sessionId) return;
+  sessionId = pid;
+  localStorage.setItem("rag_session", pid);
+  const d = await (await fetch("/session/" + encodeURIComponent(pid))).json();
+  messages = d.messages.map(m => ({ role: m.role, text: m.content }));
+  renderHistory();
+  await loadSessions();
+}
+
+function renderHistory() {
+  inner.innerHTML = "";
+  if (!messages.length) {
+    inner.innerHTML = `<div class="hello" id="hello">
+      <b>问点什么吧</b>
+      左边的示例可以直接点，也可以自己描述问题。<br>
+      支持连续追问，下一句可以直接说「那它呢」。
+    </div>`;
+    return;
+  }
+  for (const m of messages) {
+    if (m.role === "user") {
+      const el = document.createElement("div");
+      el.className = "msg user";
+      el.innerHTML = `<div class="bubble">${esc(m.text)}</div>`;
+      inner.appendChild(el);
+    } else {
+      const el = document.createElement("div");
+      el.className = "msg bot";
+      el.innerHTML = `<div class="block"><div class="ans">${esc(m.text)}</div></div>`;
+      inner.appendChild(el);
+    }
+  }
+  scrollBottom();
+}
 
 /* ---------- 左侧面板 ---------- */
 async function loadCorpus() {
@@ -369,7 +451,8 @@ async function send() {
     const resp = await fetch("/ask", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ q, n: 5, thinking: true, history }),
+      body: JSON.stringify({ q, n: 5, thinking: true, history,
+                             session: dbOn ? sessionId : null }),
     });
     if (!resp.ok) throw new Error("HTTP " + resp.status);
 
@@ -400,6 +483,7 @@ async function send() {
         ui.status.remove();
         ui.ans.innerHTML = renderAnswer(answer, sources);
         messages.push({ role: "assistant", text: answer });
+        if (dbOn) loadSessions();   // 刷新左侧的条数和时间
 
         if (d.refused) {
           ui.extra.innerHTML = `<div class="refuse">知识库里没有找到能回答这个问题的材料</div>`;
@@ -442,18 +526,42 @@ async function send() {
 goEl.addEventListener("click", send);
 qEl.addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) send(); });
 
-$("clear").addEventListener("click", () => {
+$("clear").addEventListener("click", async () => {
   if (busy) return;
   messages = [];
-  inner.innerHTML = `<div class="hello" id="hello">
-      <b>问点什么吧</b>
-      左边的示例可以直接点，也可以自己描述问题。<br>
-      支持连续追问，下一句可以直接说「那它呢」。
-    </div>`;
+  renderHistory();
+  if (dbOn) {
+    try { await newSession(); } catch (e) { /* 建造失败也不挡住继续聊 */ }
+  }
+  qEl.focus();
 });
 
-loadCorpus();
-qEl.focus();
+async function boot() {
+  loadCorpus();
+  try {
+    dbOn = (await (await fetch("/health")).json()).db === true;
+  } catch (e) { dbOn = false; }
+
+  if (dbOn) {
+    try {
+      if (!sessionId) {
+        await newSession();
+      } else {
+        const r = await fetch("/session/" + encodeURIComponent(sessionId));
+        if (r.ok) {
+          const d = await r.json();
+          messages = d.messages.map(m => ({ role: m.role, text: m.content }));
+          renderHistory();
+        } else {
+          await newSession();      // localStorage 里的 id 已失效（被删库/换机器）
+        }
+      }
+      await loadSessions();
+    } catch (e) { dbOn = false; }
+  }
+  qEl.focus();
+}
+boot();
 </script>
 </body>
 </html>

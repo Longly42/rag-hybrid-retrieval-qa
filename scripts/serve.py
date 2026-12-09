@@ -54,6 +54,8 @@ from scripts.eval import build_retriever  # noqa: E402，检索器组装只此�
 from scripts.search import load_corpus  # noqa: E402
 from src.generate.context import ChunkStore, ContextBuilder  # noqa: E402
 from src.generate.stream import Event, stream_answer  # noqa: E402
+from src import db  # noqa: E402
+from src.db import crud  # noqa: E402
 
 CORPUS = ROOT / "data" / "corpus.jsonl"
 EVAL = ROOT / "data" / "eval" / "qa.jsonl"
@@ -202,6 +204,16 @@ async def lifespan(app: FastAPI):
     print(f"[serve] 就绪 {app.state.warm_ms / 1000:.1f}s · "
           f"{st['total_docs']} 篇 / {st['total_chunks']} 块 · "
           f"{len(st['sources'])} 个源 · 模式 {MODE}", flush=True)
+    # MySQL 是旁路：连不上只关掉记录功能，问答照常跑。
+    # 绝不能让数据库故障把一个本来健康的 RAG 服务拖成 500。
+    try:
+        info = db.ping()
+        app.state.db_ok = True
+        print(f"[serve] MySQL {info['v']} / {info['db']} 已连接", flush=True)
+    except Exception as e:
+        app.state.db_ok = False
+        print(f"[serve] MySQL 不可用（{type(e).__name__}），会话/日志关闭，"
+              "问答不受影响", flush=True)
     yield
     print("[serve] 退出", flush=True)
 
@@ -217,12 +229,59 @@ app.add_middleware(
 )
 
 
-def event_lines(q: str, n: int, thinking: bool, history: list[dict] | None = None):
+def persist_turn(pid: str | None, q: str, rq: str, n: int,
+                 hits: list, done: dict | None, error: dict | None,
+                 retrieve_ms: float, total_ms: float) -> None:
+    """把一轮问答写进 MySQL。失败只打日志，绝不往外抛 —— 见 lifespan 里的降级说明。"""
+    if not app.state.db_ok or not pid:
+        return
+    try:
+        crud.append_message(pid, "user", q)
+
+        hit_ids = [h[0] for h in hits if h and h[0]]
+        top1 = float(hits[0][1]) if hits and len(hits[0]) > 1 else None
+        if done:
+            text = done.get("text", "")
+            crud.append_message(
+                pid, "assistant", text,
+                retrieval_query=rq if rq != q else None,
+                cited_chunk_ids=done.get("chunk_ids") or [],
+                latency_ms=int(done.get("total_ms") or total_ms),
+                refused=bool(done.get("refused")),
+                citation_valid=not bool(done.get("invalid")),
+            )
+            refused = bool(done.get("refused"))
+            citation_valid = not bool(done.get("invalid"))
+            gen_ms = int(done.get("gen_ms") or 0)
+        else:
+            text = (error or {}).get("partial", "")
+            crud.append_message(pid, "assistant", text or "[生成失败]")
+            refused, citation_valid, gen_ms = None, None, 0
+
+        crud.log_query(
+            pid=pid, query=q, retrieval_query=rq, n_requested=n,
+            hit_chunk_ids=hit_ids, top1_score=top1,
+            retrieve_ms=int(retrieve_ms), generate_ms=gen_ms,
+            total_ms=int(total_ms), refused=refused,
+            citation_valid=citation_valid,
+        )
+    except Exception as e:
+        # 数据库是旁路，写失败只提醒，不能影响已经流给用户的答案
+        print(f"[db] 记录失败（不影响回答）：{type(e).__name__}: {e}", flush=True)
+
+
+def event_lines(q: str, n: int, thinking: bool, history: list[dict] | None = None,
+                pid: str | None = None):
     """一次问答 -> SSE 文本行。同步生成器，FastAPI 会自动丢进线程池。"""
     # 先占住连接，见模块开头「为什么先推一个注释行」
     yield ": connected\n\n"
 
     retriever = app.state.retriever
+    t_start = time.perf_counter()
+    hits: list = []
+    rq = q
+    done: dict | None = None
+    error: dict | None = None
     try:
         rq = retrieval_query(q, history or [])
         hits = retriever.search(rq, max(n, 5))
@@ -230,28 +289,76 @@ def event_lines(q: str, n: int, thinking: bool, history: list[dict] | None = Non
         asm = ContextBuilder(app.state.store, n=n).build(q, hits, history=history)
     except Exception as e:
         # 检索阶段出错时 stream_answer 还没启动，得在这里自己造 error 事件
-        yield Event("error", {
-            "stage": "retrieve",
-            "message": f"{type(e).__name__}: {e}",
-            "partial": "", "interrupted": None, "thinking_chars": 0,
-            "finish_reason": None, "t_ms": 0.0,
-        }).sse()
+        error = {"stage": "retrieve", "message": f"{type(e).__name__}: {e}",
+                 "partial": "", "interrupted": None, "thinking_chars": 0,
+                 "finish_reason": None, "t_ms": 0.0}
+        yield Event("error", error).sse()
+        persist_turn(pid, q, rq, n, hits, None, error, 0.0,
+                     (time.perf_counter() - t_start) * 1000)
         return
+
+    retrieve_ms = (time.perf_counter() - t_start) * 1000
 
     # 检索 query 和原问题不一样时告诉前端一声，方便排查「为什么召回的是这几条」
     if rq != q:
         yield Event("meta", {"retrieval_query": rq,
                              "note": "短问题含指代，已拼接上一问做检索"}).sse()
 
-    for ev in stream_answer(asm, emit_thinking=thinking):
-        yield ev.sse()
+    try:
+        for ev in stream_answer(asm, emit_thinking=thinking):
+            if ev.kind == "done":
+                done = ev.as_dict()
+            elif ev.kind == "error":
+                error = ev.as_dict()
+            yield ev.sse()
+    finally:
+        # 客户端中途断开时 GeneratorExit 会从 yield 处抛出。放外面会让这一轮
+        # 问答的日志凭空消失；放 finally 里即使答案不完整，痕迹也留得住。
+        persist_turn(pid, q, rq, n, hits, done, error, retrieve_ms,
+                     (time.perf_counter() - t_start) * 1000)
 
 
 @app.get("/health")
 def health():
     """给前端和运维用的探针。warm_ms 能看出这次启动是不是又慢回去了。"""
     return {"ok": True, "chunks": len(app.state.store),
-            "warm_ms": round(app.state.warm_ms, 1), "mode": MODE}
+            "warm_ms": round(app.state.warm_ms, 1), "mode": MODE,
+            "db": bool(getattr(app.state, "db_ok", False))}
+
+
+def need_db() -> None:
+    if not getattr(app.state, "db_ok", False):
+        raise HTTPException(503, "MySQL 未连接，会话功能不可用")
+
+
+class SessionIn(BaseModel):
+    first_q: str = ""
+
+
+@app.post("/session")
+def session_new(body: SessionIn | None = None):
+    """建一个会话，返回 public_id。前端存在 localStorage 里。"""
+    need_db()
+    pid = crud.new_session((body.first_q if body else "") or "")
+    return {"public_id": pid}
+
+
+@app.get("/sessions")
+def session_list():
+    need_db()
+    return crud.list_sessions()
+
+
+@app.get("/session/{pid}")
+def session_get(pid: str):
+    need_db()
+    return {"messages": crud.get_messages(pid)}
+
+
+@app.delete("/session/{pid}")
+def session_delete(pid: str):
+    need_db()
+    return {"deleted": crud.delete_session(pid)}
 
 
 @app.get("/corpus")
@@ -286,6 +393,8 @@ class AskIn(BaseModel):
     thinking: bool = True
     # 20 条上限兜底：ContextBuilder 只取最后 4 条，但别让请求体无限大
     history: list[MsgIn] = Field(default_factory=list, max_length=20)
+    # 可选：给了就落库。DB 不可用时这个字段被静默忽略，问答照常。
+    session: str | None = None
 
 
 @app.post("/ask")
@@ -293,7 +402,8 @@ def ask_post(body: AskIn):
     """多轮走这条：history 塞进 body，长问题也不怕把 URL 撑爆。"""
     return StreamingResponse(
         event_lines(body.q.strip(), body.n, body.thinking,
-                    [m.model_dump() for m in body.history]),
+                    [m.model_dump() for m in body.history],
+                    pid=body.session),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )

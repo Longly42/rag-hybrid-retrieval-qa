@@ -26,6 +26,7 @@
 | 生成与溯源 | ✅ | 引用命中 **0.6759**（chunk）/ 0.7778（节级），引用合法率 0.9630 |
 | 拒答 | ✅ | 负样本 **12/12** 全部拒答；正样本真误拒 **0** |
 | HTTP + 前端 | ✅ | FastAPI + SSE，多轮对话，首字 1.4~2.8s，端到端 6~8s |
+| MySQL 数据层 | ✅ | 584 篇 / 16,869 chunk 入库，会话持久化、问答日志、按 hash 增量导入 |
 
 **已知短板**：symptom 类（「报错了怎么办」式的提问）chunk 级 0.481 / 节级 0.704，落差全在切分上——答案常散在同一小节的不同块里。这是下一步要修的地方。
 
@@ -146,7 +147,8 @@ SSE 事件顺序固定为 `sources`（材料）→ `thinking`（思考增量）�
 ├── src/
 │   ├── ingest/         # 数据管道：多源抓取、格式解析、切分清洗
 │   ├── retrieval/      # 检索内核：BM25、向量、RRF、重排
-│   └── generate/       # 生成层：prompt 拼装、引用校验、流式输出
+│   ├── generate/       # 生成层：prompt 拼装、引用校验、流式输出
+│   └── db/             # MySQL 数据层：连接、建表、会话/消息/日志 CRUD
 ├── web/                # 前端单页（原生 JS，无构建链）
 ├── scripts/            # 入口脚本：HTTP 服务、检索、评测、环境自检
 ├── models/             # 模型权重与 HF 缓存（不入库，删了自动重下）
@@ -166,5 +168,30 @@ SSE 事件顺序固定为 `sources`（材料）→ `thinking`（思考增量）�
 ### Chunk 切分的重叠策略
 
 基于 Sphinx 的 `<section>` 树递归提取，而非固定的字符硬切。这保证了代码块不被截断，且每个 Chunk 都自带完整的 `title_path` 上下文（如 `内置函数 > abs()`）。
+
+### 为什么 MySQL 不参与检索
+
+BM25 是手写倒排索引（pickle），向量是 16,869 × 768 的 float32 矩阵（npy）。这两样塞进 MySQL 只能当 BLOB 存、查出来在 Python 里算，比现在慢一个数量级。所以 MySQL 只承载**业务数据层**：会话/消息、语料元数据、问答日志。检索主路径一个字节没改，120 题基线不受影响。
+
+`chunk.vector_row` 显式记录每行向量在 `embeddings.npy` 里的行号——这是 DB 与向量表的对齐锚点，避免「答案通顺但引用指向隔壁段」的静默错位。
+
+### MySQL 相关命令
+
+```bash
+# 首次：建库建表 + 导入语料（已导入则只写新文档）
+python scripts/import_corpus.py
+
+# 校验库与 corpus.jsonl 逐字段一致
+python scripts/import_corpus.py --verify
+python scripts/export_corpus.py --verify
+
+# 从库导出回 corpus.jsonl（行序严格按 vector_row）
+python scripts/export_corpus.py
+
+# 增量判断自检（不污染正式库）
+python scripts/check_incremental.py
+```
+
+连接配置在 `.env` 的 `MYSQL_*` 五项。MySQL 不可用时服务照常问答，只是不记录会话/日志（`/health` 的 `db` 字段会显示 `false`）。
 
 如果这个项目对你有帮助，欢迎 Star ⭐️！
