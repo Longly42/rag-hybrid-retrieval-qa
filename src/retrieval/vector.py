@@ -100,10 +100,3 @@ class VectorIndex:
     def search(self, query: str, k: int = 5, instruction: str | None = None) -> list[tuple[str, float]]:
         return self.search_by_vector(self.encode([query], instruction=instruction)[0], k)
     
-
-
-
-
-
-
-

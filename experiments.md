@@ -228,3 +228,32 @@
 - 拒答率单轮只有 12 条样本，抖动大（见上），建议连跑 3 轮取均值再对外报数。
 - `RERANK_*` 仍留空：启用 API 重排就是引入 `qwen3.7-text-rerank`，与「只准用 qwen4-max」冲突，要开得先确认。
 
+
+---
+
+## HNSW 向量后端接入（2026-12-16）
+
+把自研 HNSW 图索引（`E:/workcode/hnsw-ivfpq-vector-search`，纯 NumPy）作为向量检索的
+可选后端接进 RAG，`--mode vector_hnsw` / `--mode rrf_hnsw` 可用，签名与暴力向量路完全对齐。
+
+**做法**：`src/retrieval/vector_hnsw.py` 继承 `VectorIndex`，复用其编码器与 chunk_id 对齐，
+只把打分器换成 HNSW 图搜索（平方 L2 → `cos = 1 - d²/2` 换回余弦）。首次检索时构建并落盘到
+`data/index/hnsw_m16/`（M=16 efC=64，4 层，约 20s），之后 mmap 毫秒级加载。默认 ef_search=128。
+
+**实测对比（120 题 108 正，Top-5 / Top-50）**：
+
+| 模式 | Recall@5 | MRR | 节Recall@5 | Recall@50 | 节Recall@50 |
+| --- | --- | --- | --- | --- | --- |
+| 暴力 vector | 0.5046 | 0.3284 | 0.5725 | 0.7469 | 0.7870 |
+| HNSW vector（ef=128） | 0.5093 | 0.3228 | 0.5725 | 0.7377 | 0.7778 |
+| 暴力 rrf | 0.6188 | 0.4577 | 0.6929 | – | – |
+| rrf_hnsw | 0.6096 | 0.4438 | 0.6836 | – | – |
+
+**结论**：HNSW 替换暴力向量路，Recall@5 反而 +0.005（近似搜索在语料成簇结构上偶尔更稳），
+RRF 融合口径 -0.009，召回代价 < 1.5%，全部落在 identifier 类（Recall@50 0.741→0.704）。
+延迟上 HNSW 单条 13.7ms vs 暴力 10.4ms，多出的 3ms 是图遍历的 Python 开销；其中 10ms 是
+查询编码（embedding），真正打分只有 3ms 量级。这是「接口透明、可替换」路线的兑现：
+语料再涨一个数量级时，把 vector 换成 vector_hnsw 一行不改上层。
+
+**未改动**：`serve.py` / `ask_stream.py` 的线上默认仍走暴力向量路（`--mode rrf_rerank` 默认
+组装 `VectorIndex`），HNSW 后端作为 `--mode` 的显式开关保留，不做静默替换。

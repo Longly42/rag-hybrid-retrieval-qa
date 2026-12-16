@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT))                #将项目根目录添加到sys.pat
 from scripts.search import get_index, load_corpus  # noqa: E402，导入search.py中的get_index和load_corpus函数
 from src.retrieval.bm25 import tokenize  # noqa: E402，导入tokenize函数
 from src.retrieval.vector import VectorIndex  # noqa: E402，向量检索（模型懒加载，import 本身不重）
+from src.retrieval.vector_hnsw import HnswVectorIndex  # noqa: E402，HNSW 向量后端（懒加载，签名对齐）
 from src.retrieval.fuse import RRFFusion  # noqa: E402，RRF 融合
 from src.retrieval.rerank import Reranker, load_texts  # noqa: E402，cross-encoder 重排
 from src.retrieval.rerank_api import ApiReranker  # noqa: E402，百炼 API 重排（与 Reranker 可互换）
@@ -104,9 +105,17 @@ def build_retriever(args, rows: list[dict], corpus_path: Path):
         print(f"向量表 {vi.emb.shape[0]} 行 × {vi.emb.shape[1]} 维")
         return vi
 
+    if args.mode == "vector_hnsw":
+        vi = HnswVectorIndex.load()
+        print(f"HNSW 向量 {vi.emb.shape[0]} 行 × {vi.emb.shape[1]} 维，"
+              f"ef_search={vi.ef_search}（首次检索时构建 / 载入图索引）")
+        return vi
+
     idx, ms, cached = get_index(rows, corpus_path, args.k1, args.b, rebuild=args.rebuild)
-    vi = VectorIndex.load()
-    print(f"BM25 词表 {len(idx.postings)} / 向量表 {vi.emb.shape[0]} 行")
+    # rrf_hnsw 用 HNSW 近似向量路，其余融合模式仍用精确暴力向量路
+    vi = HnswVectorIndex.load() if args.mode == "rrf_hnsw" else VectorIndex.load()
+    vi_kind = "HNSW 向量" if args.mode == "rrf_hnsw" else "向量表"
+    print(f"BM25 词表 {len(idx.postings)} / {vi_kind} {vi.emb.shape[0]} 行")
     print(f"融合 RRF k={args.rrf_k}，每路取 {args.depth} 条")
     rrf = RRFFusion([idx, vi], k=args.rrf_k, depth=args.depth)
 
@@ -252,10 +261,10 @@ def main()-> None:
     ap.add_argument("--corpus", default=str(CORPUS), help="语料路径")
     ap.add_argument("--k1", type=float, default=1.5)
     ap.add_argument("--b", type=float, default=0.75)
-    ap.add_argument("--mode", choices=("bm25", "vector", "rrf", "rrf_rerank", "rrf_rerank_api"),
+    ap.add_argument("--mode", choices=("bm25", "vector", "vector_hnsw", "rrf", "rrf_hnsw", "rrf_rerank", "rrf_rerank_api"),
                     default="bm25",
-                    help="检索模式：纯 BM25 / 纯向量 / 两路 RRF / RRF 后接本地 cross-encoder 重排"
-                         " / RRF 后接百炼 API 重排")
+                    help="检索模式：纯 BM25 / 纯向量 / 纯向量(HNSW 近似) / 两路 RRF / RRF(HNSW 向量路)"
+                         " / RRF 后接本地 cross-encoder 重排 / RRF 后接百炼 API 重排")
     ap.add_argument("--depth", type=int, default=50,
                     help="RRF 每路取多少条参与融合；rrf_rerank 模式下也是重排池大小")
     ap.add_argument("--no-title", action="store_true",
