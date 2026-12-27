@@ -1,205 +1,182 @@
-# RAG Hybrid Retrieval QA
+# rag-hybrid-retrieval-qa
 
-一个面向专业文档的高精度检索增强生成（RAG）系统。通过 **BM25 + 向量双路混合检索**、**RRF 融合** 与 **Cross-Encoder 重排**，解决大模型在专业术语、代码函数及长尾知识上的幻觉问题。
+自己写的一套文档问答系统。语料是 5 份 Python / Django / Vue 的中文文档（584 篇，切成 16,869 个 chunk），
+检索走 BM25 + 向量两路召回、RRF 融合、cross-encoder 重排，生成带 `[n]` 引用，前端是多轮 + 流式的单页。
 
-## ✨ 核心特性
+现在在往 Personal Agent 方向改：在原来的检索链路上面加 Planner / Retriever / Executor / Critic 四个角色，
+先拆问题、多路检索，再由 Critic 判断证据够不够、要不要返工。计划写在
+[PLAN_PERSONAL_AGENT.md](PLAN_PERSONAL_AGENT.md)，目前做到 step12。原单 Agent 链路和评测口径保持不动。
 
-- **多源异构数据管道**：自研爬虫与解析器，支持 HTML、Markdown、reStructuredText 等多格式文档的结构化清洗，基于 `<section>` 递归与标题层级精准切分。
-- **混合检索（Hybrid Search）**：针对纯向量检索在专有名词 / 精确关键词上召回不足的痛点，引入 BM25 与向量双路召回。
-- **RRF 分数融合**：使用 Reciprocal Rank Fusion 算法解决异构检索得分量纲不一致问题，兼顾语义泛化与字面匹配。
-- **Cross-Encoder 精排**：在 Top-50 处截断并接入 `bge-reranker-base` 重排模型，逐对推理打分，大幅提升 Top-K 命中率。
-- **流式生成与引用溯源**：SSE 逐字推送（首字 1.4~2.8s，不用等整段生成完），答案里每个 `[n]` 都能反查回具体文档段落。
-- **多轮对话**：带前文上下文，纯指代追问（「那这个配置应该怎么写」）能接上上一轮。
-- **知识库范围面板**：左侧实时展示库里有哪些源、覆盖哪些话题，先让人知道能问什么。
-- **高性能底层支持（规划中）**：检索层计划下沉至 C++17 内核（连续数组存储、最小堆 top-k 剪枝、无锁并发），解决大规模语料下的延迟瓶颈。
+## 现状
 
-## 📊 当前指标
+| 模块 | 状态 | 说明 |
+| --- | --- | --- |
+| 语料管道 | 可用 | 584 篇 → 16,869 chunk；支持 HTML / Markdown / reStructuredText；按 `<section>` 标题树切，chunk 带 `title_path` |
+| BM25 | 可用 | 手写倒排索引，单次 0.4~0.8 ms |
+| 向量 | 可用 | `bge-base-zh-v1.5` + numpy 暴力内积（16,869 × 768）；另有可选 HNSW 后端 |
+| 检索（`rrf_rerank`） | 可用 | Recall@5 0.7278，节级 0.7819；MRR 0.5696 |
+| 生成与引用校验 | 可用 | 引用命中 0.6759（chunk）/ 0.7778（节级）；引用合法率 0.9630 |
+| 拒答 | 可用 | 负样本 12/12 拒答；正样本真误拒 0（正样本拒答的 12 条都是检索没捞到 gold） |
+| HTTP + 网页 | 可用 | FastAPI + SSE；启动约 18 s，首正文 1.4~2.8 s，端到端 6~8 s |
+| MySQL 业务层 | 可用 | 5 张表（会话 / 消息 / 文档 / chunk / 问答日志），不参与检索 |
+| 多 Agent 升级 | 进行中 | step12 已落地（`src/agent/schema.py`、`planner.py`），下一步 step13 Retriever |
 
-评测集 120 题（108 正 + 12 负，116 条 gold），四类均衡。完整逐轮记录见 [experiments.md](experiments.md)。
+评测只有一个口径：`data/eval/qa.jsonl` 的 120 题（108 正 + 12 负，116 条 gold，分 concept / howto / identifier / symptom 四类）。
+生成模型是百炼 `qwen4-max`，温度 0.25；逐轮实验记录在 [experiments.md](experiments.md)。
 
-| 模块 | 状态 | 核心指标 |
-| :--- | :--- | :--- |
-| 数据清洗 | ✅ | 584 篇 → **16,869 chunk**（Python 标准库 / Django 5.2 / Vue 3 / Python-100-Days / Python 教程） |
-| BM25 检索 | ✅ | **0.4 ~ 0.8 ms** / 次（Python 手写倒排） |
-| 向量检索 | ✅ | `bge-base-zh-v1.5`，numpy 暴力检索（16,869 × 768 ≈ 48MB，不依赖 Chroma）；可选 HNSW 后端（`--mode vector_hnsw` / `rrf_hnsw`，自研图索引，召回代价 < 1.5%） |
-| RRF 融合 + 重排 | ✅ | **Recall@5 = 0.7278**，MRR 0.5696；节级 0.7819 / 0.6485 |
-| 生成与溯源 | ✅ | 引用命中 **0.6759**（chunk）/ 0.7778（节级），引用合法率 0.9630 |
-| 拒答 | ✅ | 负样本 **12/12** 全部拒答；正样本真误拒 **0** |
-| HTTP + 前端 | ✅ | FastAPI + SSE，多轮对话，首字 1.4~2.8s，端到端 6~8s |
-| MySQL 数据层 | ✅ | 584 篇 / 16,869 chunk 入库，会话持久化、问答日志、按 hash 增量导入 |
+两个口径说明：
 
-**已知短板**：symptom 类（「报错了怎么办」式的提问）chunk 级 0.481 / 节级 0.704，落差全在切分上——答案常散在同一小节的不同块里。这是下一步要修的地方。
+- 引用命中看「模型引用的块里有没有 gold」；节级是「和 gold 在同一小节」就算。两个都报，差值就是切分打散的那部分。
+- 拒答判定是「文档中未涉及」出现在答案开头 60 字内，不要求零引用（模型经常拒答后再补一句材料里其实有什么）。
 
-## 🏗️ 系统架构与链路
+## 链路
 
 ```text
-[ 多源数据 ]  HTML / Markdown / reStructuredText
-     │
-     ▼
-[ 语料清洗与切分 ]  BeautifulSoup · 正则去噪 · <section> 递归切分
-     │
-     ├─────────────────────────┐
-     │                         │
-     ▼                         ▼
-[ 向量索引 ]              [ 倒排索引 ]
-bge + numpy               BM25 + jieba
-     │                         │
-     └──────────┬──────────────┘
-                ▼
-      [ RRF 融合 · Top-50 ]
-                │
-                ▼
- [ Cross-Encoder 重排 · Top-5 ]
-      bge-reranker-base
-                │
-                ▼
- [ 上下文拼装 · 预算 6000 token ]
-    同小节合并 · 多轮前文 · 编号映射
-                │
-                ▼
-   [ LLM 流式生成 + 引用校验 ]
-                │
-                ▼
- [ 交互层 · FastAPI + SSE · 多轮 ]
+多源文档（HTML / Markdown / reStructuredText）
+  └─ 清洗切分：BeautifulSoup + 正则去噪 + <section> 递归
+       ├─ BM25 倒排（jieba）         ─┐
+       └─ 向量表（bge-base-zh-v1.5）  ─┴─ RRF 融合（每路取 50 条）
+            └─ bge-reranker-base 重排 → Top-5
+                 └─ 上下文拼装（6000 token 预算、同小节合并、多轮前文）
+                      └─ qwen4-max 生成 + 引用校验
+                           └─ FastAPI + SSE + 单页 web
 ```
 
-## 🚀 快速开始
+多 Agent 升级后的链路（step13 起逐步接上）：
 
-### 1. 环境准备
+```text
+问题 → Planner（子问题 + 检索式）→ Retriever（多路检索、去重证据池）
+     → Executor（拼 prompt、生成带 [n] 的草稿）→ Critic（规则 + LLM 评审）
+     → pass 出终稿 / rework 补查或重答（最多 2 轮）/ refuse 走固定拒答
+```
 
-```bash
-# 创建并激活虚拟环境（Windows 示例）
+## 快速开始（PowerShell）
+
+```powershell
 python -m venv venv
-./venv/Scripts/activate
-
-# 安装依赖
+.\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-```
 
-**torch 要单独装，不要用 `pip install torch`。** PyPI 上 Windows 的轮子是 CPU-only 的，
-装完 `torch.cuda.is_available()` 返回 `False` 但不会报任何错，只是编码慢十倍。正确装法：
-
-```bash
+# torch 不要直接 pip install torch：PyPI 上 Windows 轮子是 CPU-only，装完不报错、只是慢十倍
 pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu128
+
+python scripts\check_env.py    # 设备 / 输出维度 / 自洽性 / 语义区分度，四项全过才算环境就位
 ```
 
-装完跑一遍自检，四道关（设备 / 输出维度 / 自洽性 / 语义区分度）全过才算环境就位：
+模型权重默认下载到 `models/hf`（已 gitignore），走 `HF_ENDPOINT=https://hf-mirror.com`。
 
-```bash
-python scripts/check_env.py
+### 检索与问答
+
+```powershell
+python scripts\search.py                                # 交互检索：:k 10 改条数，:tok 分词预览，:q 退出
+python scripts\search.py "SESSION_COOKIE_DOMAIN 不生效" -k 3   # 查一条就退出
+
+python scripts\ask.py "DEBUG 改成 False 之后报 DisallowedHost 怎么回事"   # 检索 → 拼装 → 生成
+python scripts\ask.py "..." --prompt                                   # 顺便打印拼好的 prompt
+
+python scripts\serve.py --port 8000                     # 网页问答，启动约 18 秒
 ```
 
-模型权重默认下载到 `models/hf`（已 gitignore），走 `HF_ENDPOINT=https://hf-mirror.com` 镜像。
+### 评测
 
-### 2. 一键跑通 BM25 检索
-
-体验基于字面精准匹配的倒排索引检索效果：
-
-```bash
-python scripts/search.py
+```powershell
+python scripts\eval.py --mode rrf_rerank                   # 检索层：Recall@5 / MRR / 延迟
+python scripts\eval_gen.py --limit 5                       # 生成层：先试 5 题
+python scripts\eval_gen.py --only neg                      # 只跑 12 条负样本看拒答
+python scripts\eval_gen.py --save tmp\gen.jsonl            # 存逐题明细，换口径可离线重算
 ```
 
-首次运行将自动构建或加载本地 BM25 索引，随后进入交互式查询模式。
+### Planner（step12）
 
-```
-查询> 类装饰器 property          # 直接输入就查
-:k 10                           # 改返回条数
-:tok                            # 开关分词预览
-:q                              # 退出
+```powershell
+python -m src.agent.planner "Django 的 SESSION_COOKIE_AGE 和 CSRF_COOKIE_AGE 默认值分别是多少？"
+python -m src.agent.planner "..." --json --show-raw    # 看 JSON 输出和模型原始输出
 ```
 
-带参数运行则只查一条、查完退出，方便写进脚本：
+### MySQL 数据层
 
-```bash
-python scripts/search.py "SESSION_COOKIE_DOMAIN 不生效" -k 3
+```powershell
+python scripts\import_corpus.py              # 建库建表 + 导入（已导入的只写新文档）
+python scripts\import_corpus.py --verify     # 校验库与 corpus.jsonl 逐字段一致
+python scripts\export_corpus.py --verify     # 反向校验
+python scripts\export_corpus.py              # 从库导出回 corpus.jsonl（按 vector_row 排序）
+python scripts\check_incremental.py          # 增量自检：塞一篇临时假文档，确认只入库它
 ```
 
-### 3. 启动网页问答
+连接配置在 `.env` 的 `MYSQL_*` 五项。MySQL 不可用时检索和问答照常，只是不记会话和日志
+（`/health` 的 `db` 为 `false`）。生成、改写、Planner 共用 `.env` 里的
+`LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` 三个变量。
 
-```bash
-python scripts/serve.py --port 8000
-```
+## HTTP 接口
 
-打开 http://127.0.0.1:8000 。启动约需 **18 秒**（向量模型 + 重排模型加载与预热），
-这段时间页面打不开是正常的，不是服务没起。
-
-左侧是知识库范围面板，右侧支持多轮追问。接口一览：
+`scripts/serve.py` 起的服务一共四个口：
 
 | 方法 | 路径 | 说明 |
-| :--- | :--- | :--- |
-| `GET` | `/ask?q=&n=&thinking=` | SSE 单轮，给 `EventSource` / `curl` 用 |
-| `POST` | `/ask` | SSE 多轮，body 带 `history`，长问题走这条 |
+| --- | --- | --- |
+| `GET` | `/ask?q=&n=&thinking=` | SSE 单轮，给 `EventSource` / curl 用 |
+| `POST` | `/ask` | SSE 多轮，body 带 `history` |
 | `GET` | `/corpus` | 知识库画像：源、篇数、话题、示例问题 |
-| `GET` | `/health` | 探针，含启动耗时 |
+| `GET` | `/health` | 探针，含启动耗时和 db 状态 |
 
-SSE 事件顺序固定为 `sources`（材料）→ `thinking`（思考增量）→ `delta`（正文增量）→ `done`（终态，带引用与耗时），
-异常统一走 `error`。**客户端收到 `done` 必须主动断开**，否则浏览器会自动重连、白跑一次生成。
+SSE 事件顺序固定：`sources` → `thinking` → `delta` → `done`，出错走 `error`。
+收到 `done` 客户端要主动断开，否则浏览器会自动重连、白跑一次生成。
 
-## 📂 目录结构
+## 目录
 
 ```text
-.
-├── data/
-│   ├── raw/            # 原始抓取文件，按「格式/域名/路径」分层存储
-│   ├── urls/           # 抓取链接清单
-│   ├── manifest.jsonl  # 抓取账本，支持断点续爬与溯源
-│   └── corpus.jsonl    # 清洗切分后的 chunk 语料（可重建，不入库）
-├── src/
-│   ├── ingest/         # 数据管道：多源抓取、格式解析、切分清洗
-│   ├── retrieval/      # 检索内核：BM25、向量、RRF、重排
-│   ├── generate/       # 生成层：prompt 拼装、引用校验、流式输出
-│   └── db/             # MySQL 数据层：连接、建表、会话/消息/日志 CRUD
-├── web/                # 前端单页（原生 JS，无构建链）
-├── scripts/            # 入口脚本：HTTP 服务、检索、评测、环境自检
-├── models/             # 模型权重与 HF 缓存（不入库，删了自动重下）
-└── experiments.md      # 实验记录与指标流水账
+data/
+  raw/  urls/  manifest.jsonl   # 原始抓取与账本（raw 不入库）
+  corpus.jsonl                  # 切好的 chunk 语料（不入库，可重建）
+  eval/qa.jsonl                 # 120 题评测集（入库）
+src/
+  ingest/     crawl / parse / formats / layout
+  retrieval/  bm25 / vector / vector_hnsw / fuse / rerank / rerank_api / rewrite
+  generate/   context（拼装）/ answer（评测口径 + 引用校验）/ stream（线上流式）
+  agent/      schema.py / planner.py（step12）；step13 起加 retriever / executor / critic / orchestrator
+  db/         schema.sql / crud.py
+web/index.html                  # 单页前端，原生 JS，没有构建链
+scripts/                        # 入口：search / ask / serve / eval / eval_gen / import_corpus ...
+models/                         # 模型权重与 HF 缓存（不入库，删了自动重下）
+PLAN_PERSONAL_AGENT.md          # 多 Agent 升级计划（step12~17）
+experiments.md                  # 实验记录
 ```
 
-## 🧠 核心设计决策
+## 几个决定
 
-### 为什么不直接用 LangChain？
+**不引 LangChain。** BM25、RRF、切分都是手写的，链路上每一层都能单独测、单独换，评测也只有自己这一套 120 题。
 
-为了彻底理解 RAG 链路的每一层，本项目从零手写了 BM25 倒排索引、RRF 融合以及切分逻辑。我们认为，只有理解底层机制，才能在实际场景中做出正确的调优与权衡。
+**BM25 和向量都要。** 函数名、配置项、报错码这类查询，向量容易漂到近义概念上，BM25 兜住字面那一路。
+融合用 RRF 是因为它只看名次，不用处理两路分数量纲不一致。
 
-### 向量检索的 HNSW 后端
+**切分不按字数硬切。** 顺着 `<section>` 递归，代码块不会被拦腰切断，每块都带 `title_path`。
+单块上限 600 字，同一小节还是会被拆成几块，这部分靠拼装层的「同小节合并」补。
 
-默认走 numpy 暴力内积（16,869 × 768 在 BLAS 上几毫秒就完，且结果是精确的）。为了应对语料规模增长，
-另接了一个自研 HNSW 图索引后端（`src/retrieval/vector_hnsw.py`，内核在独立的
-`hnsw-ivfpq-vector-search` 项目里，纯 NumPy 无外部依赖），用 `--mode vector_hnsw`（纯向量）或
-`--mode rrf_hnsw`（RRF 融合）启用。它对外签名与暴力路完全一致，召回代价实测 < 1.5%，语料上十万、
-延迟成瓶颈时把向量路换成它即可，上层无需改动。
+**MySQL 不参与检索。** 倒排是 pickle，向量是 (16869, 768) 的 float32 npy，放进 MySQL 只能当 BLOB 取出来再算，
+比现在慢一个数量级。所以库只放业务数据（会话、消息、语料元数据、问答日志）。
+`chunk.vector_row` 记每个 chunk 在向量表里的行号，DB 和 npy 靠它对齐。
 
-### 为什么需要混合检索？
+**HNSW 后端。** 默认暴力内积，这个规模下几毫秒且结果精确。另有一个自研 HNSW 图索引
+（`src/retrieval/vector_hnsw.py`，内核在独立仓库 `hnsw-ivfpq-vector-search`），
+用 `--mode vector_hnsw` / `rrf_hnsw` 启用，接口和暴力路一致，实测召回代价小于 1.5%。
 
-在专业术语（如 `operator.itemgetter`）和特定错误码场景下，向量模型的 Embedding 容易发生“语义漂移”或切词破碎。引入 BM25 是为了兜住字面精确匹配的底线。
+## 多 Agent 升级进度
 
-### Chunk 切分的重叠策略
+计划在 [PLAN_PERSONAL_AGENT.md](PLAN_PERSONAL_AGENT.md)，一步一个验收：
 
-基于 Sphinx 的 `<section>` 树递归提取，而非固定的字符硬切。这保证了代码块不被截断，且每个 Chunk 都自带完整的 `title_path` 上下文（如 `内置函数 > abs()`）。
+| 步骤 | 内容 | 状态 |
+| --- | --- | --- |
+| step12 | 数据契约（Plan / Evidence / Critique / RunTrace）+ Planner（严格 JSON、重试一次、兜底） | 完成 |
+| step13 | Retriever：多查询检索 + 去重证据池 | 下一步 |
+| step14 | Executor + Critic + 返工闭环 + JSONL 轨迹 | 计划 |
+| step15 | CLI `scripts/ask_agent.py` | 计划 |
+| step16 | 120 题对照评测（多 Agent vs 单 Agent 基线） | 计划 |
+| step17 | 五类失败归因 + 文档 | 计划 |
 
-### 为什么 MySQL 不参与检索
+改动的红线：不碰 `eval.py` / `eval_gen.py` 的基线口径；改 `context.py` 前先跑 `tmp/prompt_snapshot.py`
+确认 5 条 prompt 的 sha256 不变；引用校验和拒答判定在 `answer.py` 与 `stream.py` 两边同步改。
 
-BM25 是手写倒排索引（pickle），向量是 16,869 × 768 的 float32 矩阵（npy）。这两样塞进 MySQL 只能当 BLOB 存、查出来在 Python 里算，比现在慢一个数量级。所以 MySQL 只承载**业务数据层**：会话/消息、语料元数据、问答日志。检索主路径一个字节没改，120 题基线不受影响。
+## 已知问题
 
-`chunk.vector_row` 显式记录每行向量在 `embeddings.npy` 里的行号——这是 DB 与向量表的对齐锚点，避免「答案通顺但引用指向隔壁段」的静默错位。
-
-### MySQL 相关命令
-
-```bash
-# 首次：建库建表 + 导入语料（已导入则只写新文档）
-python scripts/import_corpus.py
-
-# 校验库与 corpus.jsonl 逐字段一致
-python scripts/import_corpus.py --verify
-python scripts/export_corpus.py --verify
-
-# 从库导出回 corpus.jsonl（行序严格按 vector_row）
-python scripts/export_corpus.py
-
-# 增量判断自检（不污染正式库）
-python scripts/check_incremental.py
-```
-
-连接配置在 `.env` 的 `MYSQL_*` 五项。MySQL 不可用时服务照常问答，只是不记录会话/日志（`/health` 的 `db` 字段会显示 `false`）。
-
-如果这个项目对你有帮助，欢迎 Star ⭐️！
+- `symptom` 类（「报错了怎么办」式提问）引用命中偏低：chunk 级 0.481，节级 0.704，落差来自同一小节的答案被切到别的块。
+- q011 / q023 / q052 会编造不存在的编号，换模型仍然出现，是 prompt 约束不够硬。
+- 温度 0.25 下同题重跑会翻结论（12 条里翻过 3 条），拒答率这类比例要多轮取均值。
