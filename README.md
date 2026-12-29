@@ -5,7 +5,7 @@
 
 现在在往 Personal Agent 方向改：在原来的检索链路上面加 Planner / Retriever / Executor / Critic 四个角色，
 先拆问题、多路检索，再由 Critic 判断证据够不够、要不要返工。计划写在
-[PLAN_PERSONAL_AGENT.md](PLAN_PERSONAL_AGENT.md)，目前做到 step12。原单 Agent 链路和评测口径保持不动。
+[PLAN_PERSONAL_AGENT.md](PLAN_PERSONAL_AGENT.md)，目前做到 step15。原单 Agent 链路和评测口径保持不动。
 
 ## 现状
 
@@ -19,7 +19,7 @@
 | 拒答 | 可用 | 负样本 12/12 拒答；正样本真误拒 0（正样本拒答的 12 条都是检索没捞到 gold） |
 | HTTP + 网页 | 可用 | FastAPI + SSE；启动约 18 s，首正文 1.4~2.8 s，端到端 6~8 s |
 | MySQL 业务层 | 可用 | 5 张表（会话 / 消息 / 文档 / chunk / 问答日志），不参与检索 |
-| 多 Agent 升级 | 进行中 | step12 已落地（`src/agent/schema.py`、`planner.py`），下一步 step13 Retriever |
+| 多 Agent 升级 | 可用 | 四角色 + 返工闭环（`src/agent/`，step12–14）+ CLI `scripts/ask_agent.py`（step15） |
 
 评测只有一个口径：`data/eval/qa.jsonl` 的 120 题（108 正 + 12 负，116 条 gold，分 concept / howto / identifier / symptom 四类）。
 生成模型是百炼 `qwen4-max`，温度 0.25；逐轮实验记录在 [experiments.md](experiments.md)。
@@ -92,6 +92,19 @@ python scripts\eval_gen.py --save tmp\gen.jsonl            # 存逐题明细，�
 python -m src.agent.planner "Django 的 SESSION_COOKIE_AGE 和 CSRF_COOKIE_AGE 默认值分别是多少？"
 python -m src.agent.planner "..." --json --show-raw    # 看 JSON 输出和模型原始输出
 ```
+
+### 多 Agent 问答（step15）
+
+```powershell
+python scripts\ask_agent.py "DEBUG 改成 False 之后报 DisallowedHost 怎么回事"
+python scripts\ask_agent.py "..." --max-rounds 2 --show-trace   # 同时打印原始轨迹事件
+python scripts\ask_agent.py "如何用 Rust 写一个 web 服务"       # 语料外，应走拒答
+```
+
+输出五段：计划（子问题 + 检索式）→ 证据池（入池块数 / token / 去重）→ 过程（每轮草稿与
+Critic 裁决）→ 终稿 + 引用来源 → 统计（verdict / 轮数 / LLM 调用次数 / 耗时）。
+轨迹落在 `runs/agent/<时间戳>.jsonl`（不入库），`--no-trace` 可关闭。
+生成失败（例如额度用尽 403）时终稿标 `[生成失败]`、`verdict=exhausted`，退出码为 1，不冒充拒答。
 
 ### MySQL 数据层
 
@@ -166,10 +179,10 @@ experiments.md                  # 实验记录
 | 步骤 | 内容 | 状态 |
 | --- | --- | --- |
 | step12 | 数据契约（Plan / Evidence / Critique / RunTrace）+ Planner（严格 JSON、重试一次、兜底） | 完成 |
-| step13 | Retriever：多查询检索 + 去重证据池 | 下一步 |
-| step14 | Executor + Critic + 返工闭环 + JSONL 轨迹 | 计划 |
-| step15 | CLI `scripts/ask_agent.py` | 计划 |
-| step16 | 120 题对照评测（多 Agent vs 单 Agent 基线） | 计划 |
+| step13 | Retriever：多查询检索 + 去重证据池 | 完成 |
+| step14 | Executor + Critic + 返工闭环 + JSONL 轨迹 | 完成 |
+| step15 | CLI `scripts/ask_agent.py` | 完成 |
+| step16 | 120 题对照评测（多 Agent vs 单 Agent 基线） | 下一步 |
 | step17 | 五类失败归因 + 文档 | 计划 |
 
 改动的红线：不碰 `eval.py` / `eval_gen.py` 的基线口径；改 `context.py` 前先跑 `tmp/prompt_snapshot.py`
