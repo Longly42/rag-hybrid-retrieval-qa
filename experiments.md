@@ -257,3 +257,35 @@ RRF 融合口径 -0.009，召回代价 < 1.5%，全部落在 identifier 类（Re
 
 **未改动**：`serve.py` / `ask_stream.py` 的线上默认仍走暴力向量路（`--mode rrf_rerank` 默认
 组装 `VectorIndex`），HNSW 后端作为 `--mode` 的显式开关保留，不做静默替换。
+
+---
+
+## 多 Agent 对照评测（step15–16，2026-12-29）
+
+**状态：脚本就绪 + 离线验收通过；120 题真实对照未跑 —— 百炼 key 仍返回 403 `insufficient_quota`（Free quota exhausted，2026-12-29 实测）。** 本轮不写任何多 Agent 实测数字；下表先列口径，配额恢复后跑两条命令补齐。
+
+- step15 `scripts/ask_agent.py`：多跳 / 单跳 / 语料外 / `--show-trace` / Planner fallback 用假检索 + 假模型离线验收通过（`tmp/check_ask_agent.py`）；真实链路在 403 下实测：Planner 兜底 `queries=[原问题]`、Executor 生成失败记 error、Critic 规则层两轮 rework、终稿 `verdict=exhausted` 标 `[生成失败]`，不冒充拒答（退出码 1）。
+- step16 `scripts/eval_agent.py`：判分口径照抄 `eval_gen.py`（chunk/节级引用命中、合法率、负样本拒答、正样本真误拒 / 检索无 gold 分开），另加过程指标（平均轮数、返工题占比、平均 LLM 调用、耗时中位、verdict 分布、Planner fallback、超轮）。离线验收（`tmp/check_eval_agent.py`）覆盖：正/负样本计分、规则层强制 rework 后第 2 轮修正（`bad` 记最终稿、`bad_rounds` 记过程）、`--limit 2` 后 `--resume` 只补跑后 2 题、汇总与对照表渲染。
+
+配额恢复后执行：
+
+```powershell
+python scripts\eval_agent.py --limit 6 --only neg --out-dir runs\agent_eval\smoke
+python scripts\eval_agent.py --out-dir runs\agent_eval\120
+# 中断续跑：同一 --out-dir 加 --resume
+```
+
+对照基准（单 Agent，2026-12-04，qwen4-max，rrf_rerank）：引用命中 0.6759（chunk）/ 0.7778（节级）、合法率 0.9630、负样本拒答 12/12、正样本拒答 12（真误拒 0 / 检索无 gold 12）、延迟中位 8463 ms、prompt 中位 1650 token、LLM 1 次/题。
+
+| 指标 | 单 Agent 基线 | 多 Agent（待跑） | 涨跌 |
+| --- | --- | --- | --- |
+| 引用命中（chunk 级） | 0.6759 | 待填 | 待填 |
+| 引用命中（节级） | 0.7778 | 待填 | 待填 |
+| 引用合法率 | 0.9630 | 待填 | 待填 |
+| 负样本拒答 | 12/12 | 待填 | 待填 |
+| 正样本真误拒 | 0 | 待填 | 待填 |
+| 平均轮数 / 返工题占比 | – / – | 待填 | – |
+| 平均 LLM 调用 / 题 | 1 次 | 待填 | 待填 |
+| 延迟中位（ms） | 8463 | 待填 | 待填 |
+
+附：step16 也用来回答简历里的「引用合法率 0.8650 → 0.9630」——「0.8650」全仓无据（见 PLAN 第 0 节），真实起点是 0.9630；多 Agent 这组数出来之前，简历不写前后对比，只写实测值。

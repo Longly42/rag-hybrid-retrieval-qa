@@ -84,7 +84,17 @@ python scripts\eval.py --mode rrf_rerank                   # 检索层：Recall@
 python scripts\eval_gen.py --limit 5                       # 生成层：先试 5 题
 python scripts\eval_gen.py --only neg                      # 只跑 12 条负样本看拒答
 python scripts\eval_gen.py --save tmp\gen.jsonl            # 存逐题明细，换口径可离线重算
+
+python scripts\eval_agent.py --limit 6 --only neg          # 多 Agent 冒烟（先 6 条负样本）
+python scripts\eval_agent.py --out-dir runs\agent_eval\120 # 120 题对照评测（vs 单 Agent 基线）
+python scripts\eval_agent.py --out-dir runs\agent_eval\120 --resume   # 中断后续跑
 ```
+
+`eval_agent.py` 的判分口径与 `eval_gen.py` 一致，额外报过程指标（平均轮数 / 返工题占比 /
+LLM 调用次数 / 耗时中位 / verdict 分布 / Planner fallback / 超轮）；结果目录下有
+`results.jsonl`（逐题，可续跑）、`traces/<qid>.jsonl`、`summary.json`、`summary.md`
+（含「多 Agent vs 单 Agent 基线」对照表；子集运行标「不比较」，只有 108 正 + 12 负全集才逐项比）。
+截至 2026-12-29，脚本与离线验收已完成，120 题实测因百炼 key 403 额度耗尽待跑（见 experiments.md）。
 
 ### Planner（step12）
 
@@ -182,7 +192,7 @@ experiments.md                  # 实验记录
 | step13 | Retriever：多查询检索 + 去重证据池 | 完成 |
 | step14 | Executor + Critic + 返工闭环 + JSONL 轨迹 | 完成 |
 | step15 | CLI `scripts/ask_agent.py` | 完成 |
-| step16 | 120 题对照评测（多 Agent vs 单 Agent 基线） | 下一步 |
+| step16 | 120 题对照评测（多 Agent vs 单 Agent 基线） | 脚本完成（离线验收通过）；120 题实测待配额恢复 |
 | step17 | 五类失败归因 + 文档 | 计划 |
 
 改动的红线：不碰 `eval.py` / `eval_gen.py` 的基线口径；改 `context.py` 前先跑 `tmp/prompt_snapshot.py`
