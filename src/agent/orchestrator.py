@@ -133,7 +133,10 @@ class Orchestrator:
         *,
         history: list[dict] | None = None,
         trace_path: str | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> AgentResult:
+        """跑完整闭环。on_event 是可选的实时观察者（如 serve.py 的 SSE 推送）：
+        每条事件进 trace 后立刻回调一次；回调抛异常只吞掉，不能把问答链路带崩。"""
         q = (question or "").strip()
         if not q:
             raise ValueError("question 不能为空")
@@ -141,12 +144,26 @@ class Orchestrator:
         trace = RunTrace(question=q)
         llm_calls = 0
 
+        def emit(ev: dict[str, Any]) -> None:
+            if on_event is None:
+                return
+            try:
+                on_event(ev)
+            except Exception:
+                pass
+
+        def add(role: str, **fields: Any) -> dict[str, Any]:
+            """写轨迹并同步推给观察者（SSE 端按 role 转成同名事件）。"""
+            ev = trace.add(role, **fields)
+            emit(ev)
+            return ev
+
         # 1) Planner
         t0 = time.perf_counter()
         plan = make_plan(q, history, call=self.planner_call)
         ms = (time.perf_counter() - t0) * 1000
         llm_calls += plan.attempts
-        trace.add(
+        add(
             "planner",
             sub_questions=list(plan.sub_questions),
             queries=list(plan.queries),
@@ -161,7 +178,7 @@ class Orchestrator:
         t0 = time.perf_counter()
         pool = self.retriever.retrieve(plan.queries)
         ms = (time.perf_counter() - t0) * 1000
-        trace.add(
+        add(
             "retriever",
             round=0,
             queries=list(pool.queries),
@@ -189,7 +206,7 @@ class Orchestrator:
             asm, draft = ex.assembled, ex.answer
             exec_calls = 1 if asm.sources else 0   # 无材料时 generate 直接拒答，不调模型
             llm_calls += exec_calls
-            trace.add(
+            add(
                 "executor",
                 round=rnd,
                 feedback=feedback,
@@ -212,7 +229,7 @@ class Orchestrator:
             )
             ms = (time.perf_counter() - t0) * 1000
             llm_calls += self.critic.last_attempts
-            trace.add(
+            add(
                 "critic",
                 round=rnd,
                 verdict=critique.verdict,
@@ -237,7 +254,7 @@ class Orchestrator:
                 pool = self.retriever.retrieve(critique.new_queries, pool=pool)
                 ms = (time.perf_counter() - t0) * 1000
                 added = [x for x in pool.queries if x not in prev_queries]
-                trace.add(
+                add(
                     "retriever",
                     round=rnd,
                     queries=added,
@@ -276,7 +293,7 @@ class Orchestrator:
                 final_text, refused, citations = draft.text, False, list(draft.chunk_ids)
 
         latency_ms = (time.perf_counter() - t_start) * 1000
-        trace.add(
+        add(
             "final",
             verdict=verdict,
             refused=refused,

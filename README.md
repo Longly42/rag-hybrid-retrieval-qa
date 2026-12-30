@@ -149,6 +149,9 @@ CLI、评测、归因共用同一份格式。
 主因是 Critic 过度返工（`exhausted` 61/120）；五类归因主轴里检索未召回 27、重排挤落 14、
 拒答偏差 5、引用编造 2、未归类 1（正样本未命中 49 题）。这组数字照实写，不美化。
 
+服务端接入：`serve.py` 的 `GET/POST /agent` 把同一条 `Orchestrator.run` 的轨迹事件实时推成
+SSE（`Orchestrator.run(..., on_event=cb)` 回调，后台线程 + queue 转发），不重复加载模型。
+
 ### MySQL 数据层
 
 ```powershell
@@ -165,17 +168,30 @@ python scripts\check_incremental.py          # 增量自检：塞一篇临时假
 
 ## HTTP 接口
 
-`scripts/serve.py` 起的服务一共四个口：
+`scripts/serve.py` 起的服务一共四个单 Agent 口 + 两个多 Agent 口：
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/ask?q=&n=&thinking=` | SSE 单轮，给 `EventSource` / curl 用 |
 | `POST` | `/ask` | SSE 多轮，body 带 `history` |
+| `GET` | `/agent?q=&n=&max_rounds=` | SSE 多 Agent 单轮：`planner` → `retriever` → (`executor` → `critic`)* → `final`（step18） |
+| `POST` | `/agent` | SSE 多 Agent 多轮，body 带 `history` / `n` / `max_rounds`（1~4，默认 2） |
 | `GET` | `/corpus` | 知识库画像：源、篇数、话题、示例问题 |
 | `GET` | `/health` | 探针，含启动耗时和 db 状态 |
 
-SSE 事件顺序固定：`sources` → `thinking` → `delta` → `done`，出错走 `error`。
+单 Agent（`/ask`）SSE 事件顺序固定：`sources` → `thinking` → `delta` → `done`，出错走 `error`。
 收到 `done` 客户端要主动断开，否则浏览器会自动重连、白跑一次生成。
+
+多 Agent（`/agent`）不走流式正文，事件名直接是角色名（`planner` / `retriever` / `executor` /
+`critic` / `final`），每条 data 与 `runs/agent/` 的 JSONL 同构、额外带 `kind` 字段；
+`final` 事件即终稿（`answer` / `citations` / `verdict` / `rounds` / `llm_calls` / `alert`），
+链路异常折成 `error`（`stage=agent`）。复用服务启动时已加载的检索器与 ChunkStore，不额外占显存；
+多 Agent 入口不写 MySQL 会话表（会话/日志仍归单 Agent 主路径）。
+
+```powershell
+# 多 Agent SSE 冒烟（curl 看事件流）
+curl -N "http://127.0.0.1:8000/agent?q=DEBUG%20改成%20False%20后报%20DisallowedHost%20怎么回事"
+```
 
 ## 目录
 
@@ -193,7 +209,7 @@ src/
 web/index.html                  # 单页前端，原生 JS，没有构建链
 scripts/                        # 入口：search / ask / serve / eval / eval_gen / import_corpus ...
 models/                         # 模型权重与 HF 缓存（不入库，删了自动重下）
-PLAN_PERSONAL_AGENT.md          # 多 Agent 升级计划（step12~17）
+PLAN_PERSONAL_AGENT.md          # 多 Agent 升级计划（step12~17；step18 为服务端接入）
 experiments.md                  # 实验记录
 ```
 
@@ -227,6 +243,7 @@ experiments.md                  # 实验记录
 | step15 | CLI `scripts/ask_agent.py` | 完成 |
 | step16 | 120 题对照评测（多 Agent vs 单 Agent 基线） | 完成（2026-12-29 实测，同模型对照 -11.1 pp，见 experiments.md） |
 | step17 | 五类失败归因 `scripts/attribute_failures.py` + 文档 | 完成 |
+| step18 | `serve.py` 多 Agent 模式（`GET/POST /agent` SSE）+ `Orchestrator.run(on_event=...)`（计划 step15 的可选项，提前落地） | 完成 |
 
 改动的红线：不碰 `eval.py` / `eval_gen.py` 的基线口径；改 `context.py` 前先跑 `tmp/prompt_snapshot.py`
 确认 5 条 prompt 的 sha256 不变；引用校验和拒答判定在 `answer.py` 与 `stream.py` 两边同步改。

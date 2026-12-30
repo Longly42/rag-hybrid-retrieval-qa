@@ -318,6 +318,77 @@ def event_lines(q: str, n: int, thinking: bool, history: list[dict] | None = Non
                      (time.perf_counter() - t_start) * 1000)
 
 
+# ---------------- 多 Agent 模式（step18） ----------------
+AGENT_MAX_ROUNDS = 4
+
+
+def build_agent_orchestrator(retriever, store, *, n: int = 5, budget: int = 6000, max_rounds: int = 2):
+    """按请求组装 Orchestrator：只新建轻量对象（AgentRetriever / ContextBuilder / Orchestrator），
+    检索器与 ChunkStore 复用服务启动时已加载的那一份，不重复占显存。"""
+    from src.agent.orchestrator import Orchestrator
+    from src.agent.retriever import AgentRetriever
+
+    agent_retriever = AgentRetriever(retriever, k=5, store=store)
+    builder = ContextBuilder(store, n=n, budget=budget)
+    return Orchestrator(agent_retriever, builder, max_rounds=max_rounds)
+
+
+def _agent_sse(ev: dict) -> str:
+    """一条轨迹事件 -> SSE 文本行。事件名直接用角色名（planner / retriever / executor /
+    critic / final），负载与 runs/agent 下的 JSONL 同构；额外带 kind 字段，让
+    fetch+getReader 的消费方也能直接 switch(data.kind)，不必再猜一次。"""
+    role = str(ev.get("role") or "message")
+    data = {k: v for k, v in ev.items() if k != "role"}
+    payload = json.dumps({"kind": role, **data}, ensure_ascii=False, default=str)
+    return f"event: {role}\ndata: {payload}\n\n"
+
+
+def agent_event_lines(question: str, *, history: list[dict] | None = None,
+                      orchestrator=None, build=None):
+    """多 Agent 问答 -> SSE 文本行（step18）。
+
+    为什么丢后台线程 + queue：Orchestrator.run 是同步阻塞的（Planner / Executor / Critic
+    各一次 LLM 调用），同步生成器里没法边跑边 yield；on_event 回调把每条事件塞进 queue，
+    这个生成器在另一边取出推给客户端。顺序固定 planner → retriever → (executor → critic)*
+    → final；链路异常折成 error 事件（stage=agent），不让连接挂死或抛 500。
+    orchestrator / build 可注入：离线验收不启动模型、不调 LLM。
+    """
+    import queue
+    import threading
+
+    yield ": connected\n\n"
+    if orchestrator is None:
+        orchestrator = build() if build is not None else build_agent_orchestrator(
+            app.state.retriever, app.state.store, max_rounds=2)
+
+    box: "queue.Queue[tuple[str, object]]" = queue.Queue()
+
+    def worker() -> None:
+        try:
+            orchestrator.run(
+                question,
+                history=history,
+                on_event=lambda ev: box.put(("event", dict(ev))),
+            )
+        except Exception as exc:  # 链路异常不能让连接挂死：折成 error 事件后结束
+            box.put(("error", exc))
+        finally:
+            box.put(("end", None))
+
+    threading.Thread(target=worker, daemon=True, name="agent-query").start()
+    while True:
+        kind, payload = box.get()
+        if kind == "end":
+            break
+        if kind == "event":
+            yield _agent_sse(payload)
+        elif kind == "error":
+            yield Event("error", {
+                "stage": "agent",
+                "message": f"{type(payload).__name__}: {payload}",
+            }).sse()
+
+
 @app.get("/health")
 def health():
     """给前端和运维用的探针。warm_ms 能看出这次启动是不是又慢回去了。"""
@@ -404,6 +475,55 @@ def ask_post(body: AskIn):
         event_lines(body.q.strip(), body.n, body.thinking,
                     [m.model_dump() for m in body.history],
                     pid=body.session),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
+
+
+class AgentIn(BaseModel):
+    q: str = Field(..., min_length=1, max_length=2000)
+    n: int = Field(5, ge=1, le=MAX_N)
+    max_rounds: int = Field(2, ge=1, le=AGENT_MAX_ROUNDS)
+    history: list[MsgIn] = Field(default_factory=list, max_length=20)
+
+
+@app.post("/agent")
+def agent_post(body: AgentIn):
+    """多 Agent 模式（step18）：SSE 推 planner / retriever / executor / critic / final。
+
+    和 /ask 的差别：不做流式正文（终稿在 final 事件里一次性给），但过程透明——
+    拆了什么子问题、补查了什么、Critic 第几轮判了什么都在事件里。
+    不写 MySQL 会话表（多 Agent 目前是演示/评测入口，单 Agent 才是线上主路径）。"""
+    q = body.q.strip()
+    if not q:
+        raise HTTPException(400, "q 不能为空")
+    return StreamingResponse(
+        agent_event_lines(
+            q,
+            history=[m.model_dump() for m in body.history],
+            build=lambda: build_agent_orchestrator(
+                app.state.retriever, app.state.store,
+                n=body.n, max_rounds=body.max_rounds),
+        ),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
+
+
+@app.get("/agent")
+def agent_get(q: str, n: int = 5, max_rounds: int = 2):
+    """单轮版（给 curl / EventSource 用；多轮走 POST /agent 带 history）。"""
+    q = q.strip()
+    if not q:
+        raise HTTPException(400, "q 不能为空")
+    n = max(1, min(n, MAX_N))
+    max_rounds = max(1, min(max_rounds, AGENT_MAX_ROUNDS))
+    return StreamingResponse(
+        agent_event_lines(
+            q,
+            build=lambda: build_agent_orchestrator(
+                app.state.retriever, app.state.store, n=n, max_rounds=max_rounds),
+        ),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )
