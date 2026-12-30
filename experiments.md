@@ -260,32 +260,87 @@ RRF 融合口径 -0.009，召回代价 < 1.5%，全部落在 identifier 类（Re
 
 ---
 
-## 多 Agent 对照评测（step15–16，2026-12-29）
+## 多 Agent 对照评测 + 五类归因（step15–17，2026-12-29 实测）
 
-**状态：脚本就绪 + 离线验收通过；120 题真实对照未跑 —— 百炼 key 仍返回 403 `insufficient_quota`（Free quota exhausted，2026-12-29 实测）。** 本轮不写任何多 Agent 实测数字；下表先列口径，配额恢复后跑两条命令补齐。
+**状态：120 题已跑完。** 原先「脚本就绪、待配额」的说明作废：2026-12-29 换新百炼 key 后，
+用 `deepseek-v4.1-flash-1214` 实测（本地未提交的临时改动：Planner / Critic / answer 三处加
+`enable_thinking: false`）。为保证公平，同模型另跑了一组**单 Agent 对照**
+（`runs/agent_eval/single_120_ds1214/`），多 Agent 的涨跌只看这一列，原 qwen4-max 基线只作历史参考。
 
-- step15 `scripts/ask_agent.py`：多跳 / 单跳 / 语料外 / `--show-trace` / Planner fallback 用假检索 + 假模型离线验收通过（`tmp/check_ask_agent.py`）；真实链路在 403 下实测：Planner 兜底 `queries=[原问题]`、Executor 生成失败记 error、Critic 规则层两轮 rework、终稿 `verdict=exhausted` 标 `[生成失败]`，不冒充拒答（退出码 1）。
-- step16 `scripts/eval_agent.py`：判分口径照抄 `eval_gen.py`（chunk/节级引用命中、合法率、负样本拒答、正样本真误拒 / 检索无 gold 分开），另加过程指标（平均轮数、返工题占比、平均 LLM 调用、耗时中位、verdict 分布、Planner fallback、超轮）。离线验收（`tmp/check_eval_agent.py`）覆盖：正/负样本计分、规则层强制 rework 后第 2 轮修正（`bad` 记最终稿、`bad_rounds` 记过程）、`--limit 2` 后 `--resume` 只补跑后 2 题、汇总与对照表渲染。
+- 多 Agent：`runs/agent_eval/120/`，120 题全部完成，526 次 LLM 调用，合计 **718,781 token**
+  （prompt 608,137 + completion 110,644），约 23 分钟
+- 单 Agent 同模型对照：120 次调用，**165,382 token**（prompt 149,569 + completion 15,813）
+- 2026-12-04 qwen4-max 基线（跨模型，仅参考）：chunk 0.6759 / 节级 0.7778 / 合法率 0.9630 /
+  负样本 12/12 / 真误拒 0 / 延迟中位 8463 ms
 
-配额恢复后执行：
+### 对照表（同模型 deepseek-v4.1-flash-1214）
+
+| 指标 | 单 Agent 同模型 | 多 Agent | 涨跌 |
+| --- | --- | --- | --- |
+| 引用命中（chunk 级） | 0.6574（71/108） | 0.5463（59/108） | **-11.1 pp** |
+| 引用命中（节级） | 0.7407（80/108） | 0.6019（65/108） | -13.9 pp |
+| 引用合法率（无编造编号） | 0.9815（106/108） | 0.9722（105/108） | -0.9 pp |
+| 负样本拒答 | 12/12 | 12/12 | 0 |
+| 正样本拒答（真误拒 / 检索无 gold） | 25（6 / 19） | 22（12 / 10） | 真误拒 +6 |
+| 生成失败 | 0 | 0 | 0 |
+| 延迟中位 | 1577 ms | 10691 ms | +9114 ms |
+| prompt token 中位 | 1650 | 2206 | +556 |
+| LLM 调用 / 题 | 1 次 | 4.38 次 | token 4.35× |
+| 平均 Executor 轮数 / 返工题占比 | – | 1.69 / 69.2% | – |
+| verdict 分布 | – | pass 30 / refuse 29 / exhausted 61 | – |
+| Planner fallback | – | 0 题 | – |
+
+**照实写的结论**：同模型下多 Agent 比单 Agent 引用命中 **-11.1 pp**、真误拒 **+6**、token **4.35×**，
+当前实现没有收益。归因里能看到原因：120 题里 61 题走到 `exhausted`（两轮评审仍 rework，最后靠保守收尾），
+返工题占 69.2%；Critic 频繁把本来能命中的草稿打回重写，多出来的检索式把池子撑大却没能转成引用命中。
+这条路线要不要留、怎么调（例如 Critic 判定阈值 / 轮数 / 子问题覆盖口径），下一轮用归因结果决定，不先改数据。
+
+### 五类失败归因（step17，`scripts/attribute_failures.py`）
+
+口径：多标签计数可重叠；另给一份互斥主轴（检索未召回 → 重排挤落 → 切分打散 → 引用编造 → 拒答偏差 → 未归类）
+让每条失败题只归一类；生成失败不进五类、单列。单 Agent 对照目录没有轨迹，`重排挤落` 不可判。
+
+| 五类（多标签） | 多 Agent（120 题） | 单 Agent 同模型 | qid（多 Agent） |
+| --- | --- | --- | --- |
+| 检索未召回 | 27 /108 正样本 | 29 /108 | q004 q005 q010 q012 q021 q031 q035 q042 q049 q050 q053 q057 q064 q069 q070 q076 q077 q079 q089 q090 q098 q103 q106 q111 q115 q116 q120 |
+| 重排挤落 | 14 /108 正样本 | —（无轨迹，不可判） | q002 q008 q013 q014 q018 q020 q040 q041 q052 q059 q084 q085 q117 q119 |
+| 切分打散 | 6 /108 正样本 | 9 /108 | q002 q013 q040 q041 q049 q064 |
+| 引用编造 | 3 /108 正样本 | 2 /108 | q011 q023 q052 |
+| 拒答偏差 | 12 /120 题内（真误拒 12 + 负样本硬答 0） | 6（真误拒 6 + 硬答 0） | q008 q011 q014 q023 q052 q059 q084 q088 q093 q099 q104 q113 |
+
+多 Agent 互斥主轴（合计 = 49 条未命中正样本）：
+
+| 主轴 | 题数 | qid |
+| --- | --- | --- |
+| 检索未召回 | 27 | 同上 |
+| 重排挤落 | 14 | 同上 |
+| 引用编造 | 2 | q011 q023 |
+| 拒答偏差 | 5 | q088 q093 q099 q104 q113 |
+| 未归类（gold 已进最终 sources 仍没引到） | 1 | q030 |
+
+按 kind 的主轴分布（依次为 检索未召回 / 重排挤落 / 引用编造 / 拒答偏差 / 未归类）：
+concept 4/3/0/3/0、howto 8/5/0/1/0、identifier 6/0/1/0/1、symptom 9/6/1/1/0。
+`symptom` 仍是最大短板：主轴 16 条里有 15 条落在检索未召回（9）和重排挤落（6）。
+
+**下一步该先修什么（按主轴排序）**：
+1. 检索层：`symptom` 类（报错关键词）召回不进来——不改切分/不做查询改写的话，
+   多 Agent 的 Planner 子问题也没能把它救回来（检索未召回 29 → 27 只少了 2 条）。
+2. Critic 过度返工：`exhausted` 61 题里有一部分 gold 已经在 sources 里（真误拒 12），
+   规则层只该拦非法引用，模型层「子问题没覆盖全」的门槛偏严；下轮先看 `exhausted` 题的 traces 再调 prompt。
+3. 重排挤落 14 题：池子 8 条进 ContextBuilder 后只取 5 条，不少 gold 被同小节兄弟块挤掉——
+   可在拼装层做同小节合并后再按 gold 覆盖选条目，或把 `n` 从 5 提到 8 做消融（属于实验，不先改默认）。
+
+### 复现命令
 
 ```powershell
-python scripts\eval_agent.py --limit 6 --only neg --out-dir runs\agent_eval\smoke
-python scripts\eval_agent.py --out-dir runs\agent_eval\120
-# 中断续跑：同一 --out-dir 加 --resume
+python scripts\eval_agent.py --out-dir runs\agent_eval\120            # 120 题多 Agent
+python scripts\eval_agent.py --out-dir runs\agent_eval\120 --resume   # 中断续跑
+python scripts\attribute_failures.py --run-dir runs\agent_eval\120 --out-dir runs\agent_eval\120
+python scripts\attribute_failures.py --run-dir runs\agent_eval\single_120_ds1214
 ```
 
-对照基准（单 Agent，2026-12-04，qwen4-max，rrf_rerank）：引用命中 0.6759（chunk）/ 0.7778（节级）、合法率 0.9630、负样本拒答 12/12、正样本拒答 12（真误拒 0 / 检索无 gold 12）、延迟中位 8463 ms、prompt 中位 1650 token、LLM 1 次/题。
+> 注意：2026-12-29 的实测用的是本地未提交的 `enable_thinking: false` 临时改动与 `.env` 里的新 key；
+> 换回 qwen4-max / 默认思考链时数字不可直接沿用。
 
-| 指标 | 单 Agent 基线 | 多 Agent（待跑） | 涨跌 |
-| --- | --- | --- | --- |
-| 引用命中（chunk 级） | 0.6759 | 待填 | 待填 |
-| 引用命中（节级） | 0.7778 | 待填 | 待填 |
-| 引用合法率 | 0.9630 | 待填 | 待填 |
-| 负样本拒答 | 12/12 | 待填 | 待填 |
-| 正样本真误拒 | 0 | 待填 | 待填 |
-| 平均轮数 / 返工题占比 | – / – | 待填 | – |
-| 平均 LLM 调用 / 题 | 1 次 | 待填 | 待填 |
-| 延迟中位（ms） | 8463 | 待填 | 待填 |
-
-附：step16 也用来回答简历里的「引用合法率 0.8650 → 0.9630」——「0.8650」全仓无据（见 PLAN 第 0 节），真实起点是 0.9630；多 Agent 这组数出来之前，简历不写前后对比，只写实测值。
+附：step16 也用来回答简历里的「引用合法率 0.8650 → 0.9630」——「0.8650」全仓无据（见 PLAN 第 0 节），
+真实起点是基线 0.9630；多 Agent 同模型实测合法率 0.9722，**没有 0.8650 这个起点，简历不要写前后对比**。

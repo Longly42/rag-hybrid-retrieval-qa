@@ -5,7 +5,8 @@
 
 现在在往 Personal Agent 方向改：在原来的检索链路上面加 Planner / Retriever / Executor / Critic 四个角色，
 先拆问题、多路检索，再由 Critic 判断证据够不够、要不要返工。计划写在
-[PLAN_PERSONAL_AGENT.md](PLAN_PERSONAL_AGENT.md)，目前做到 step15。原单 Agent 链路和评测口径保持不动。
+[PLAN_PERSONAL_AGENT.md](PLAN_PERSONAL_AGENT.md)，step12–17 已完成（多 Agent 评测 + 五类失败归因已实测）。
+原单 Agent 链路和评测口径保持不动；多 Agent 是并列的新入口，单独报数。
 
 ## 现状
 
@@ -19,7 +20,7 @@
 | 拒答 | 可用 | 负样本 12/12 拒答；正样本真误拒 0（正样本拒答的 12 条都是检索没捞到 gold） |
 | HTTP + 网页 | 可用 | FastAPI + SSE；启动约 18 s，首正文 1.4~2.8 s，端到端 6~8 s |
 | MySQL 业务层 | 可用 | 5 张表（会话 / 消息 / 文档 / chunk / 问答日志），不参与检索 |
-| 多 Agent 升级 | 可用 | 四角色 + 返工闭环（`src/agent/`，step12–14）+ CLI `scripts/ask_agent.py`（step15） |
+| 多 Agent 升级 | 可用 | 四角色 + 返工闭环（`src/agent/`，step12–14）+ CLI `scripts/ask_agent.py`（step15）+ 120 题对照评测（step16）+ 五类失败归因（step17）；同模型实测见 experiments.md |
 
 评测只有一个口径：`data/eval/qa.jsonl` 的 120 题（108 正 + 12 负，116 条 gold，分 concept / howto / identifier / symptom 四类）。
 生成模型是百炼 `qwen4-max`，温度 0.25；逐轮实验记录在 [experiments.md](experiments.md)。
@@ -94,7 +95,17 @@ python scripts\eval_agent.py --out-dir runs\agent_eval\120 --resume   # 中断�
 LLM 调用次数 / 耗时中位 / verdict 分布 / Planner fallback / 超轮）；结果目录下有
 `results.jsonl`（逐题，可续跑）、`traces/<qid>.jsonl`、`summary.json`、`summary.md`
 （含「多 Agent vs 单 Agent 基线」对照表；子集运行标「不比较」，只有 108 正 + 12 负全集才逐项比）。
-截至 2026-12-29，脚本与离线验收已完成，120 题实测因百炼 key 403 额度耗尽待跑（见 experiments.md）。
+2026-12-29 已用 `deepseek-v4.1-flash-1214` 跑完 120 题（同模型另跑了单 Agent 对照）：多 Agent
+引用命中 0.5463、同模型单 Agent 0.6574（-11.1 pp），token 4.35×；逐题归因见下（完整表在 experiments.md）。
+
+```powershell
+python scripts\attribute_failures.py --run-dir runs\agent_eval\120 --out-dir runs\agent_eval\120
+python scripts\attribute_failures.py --run-dir runs\agent_eval\single_120_ds1214   # 无轨迹目录自动降级
+```
+
+`attribute_failures.py` 读 `results.jsonl` + `traces/`（不调模型），按五类输出计数与 qid 列表：
+检索未召回 / 重排挤落 / 切分打散 / 引用编造 / 拒答偏差。除了可重叠的多标签计数，还给一份互斥主轴
+（每条失败题只归一类），结果目录下写 `attribute.json` / `attribute.md`。
 
 ### Planner（step12）
 
@@ -115,6 +126,28 @@ python scripts\ask_agent.py "如何用 Rust 写一个 web 服务"       # 语料
 Critic 裁决）→ 终稿 + 引用来源 → 统计（verdict / 轮数 / LLM 调用次数 / 耗时）。
 轨迹落在 `runs/agent/<时间戳>.jsonl`（不入库），`--no-trace` 可关闭。
 生成失败（例如额度用尽 403）时终稿标 `[生成失败]`、`verdict=exhausted`，退出码为 1，不冒充拒答。
+
+### 多 Agent 协作（Planner / Retriever / Executor / Critic）
+
+四个角色各管一段，编排在 `src/agent/orchestrator.py`，`max_rounds=2` 是硬上限：
+
+| 角色 | 文件 | 输入 → 输出 | 关键约束 |
+| --- | --- | --- | --- |
+| Planner | `src/agent/planner.py` | 问题（+ 历史）→ `Plan(sub_questions, queries≤4)` | 严格 JSON；解析失败重试 1 次，再失败退化为 `queries=[原问题]`（`fallback=True`），链路不断 |
+| Retriever | `src/agent/retriever.py` | `Plan.queries` → 去重证据池 `EvidencePool` | 按 chunk_id 去重取最高分，上限 8 条 / 4000 token，重复 query 记 `skipped`；复用的是 `rrf_rerank` 那套检索器 |
+| Executor | `src/agent/executor.py` | 证据池 + 原问题（+ 上轮评审意见）→ 草稿 `Answer` | 复用 `generate(asm)` 与引用校验、拒答口径，不另起一套 |
+| Critic | `src/agent/critic.py` | 草稿 + 材料 → `pass / rework / refuse` | 规则层（非法引用、生成失败）一票 `rework`，优先于模型层；模型层严格 JSON，失败重试 1 次后按规则层降级 |
+
+编排循环：`Planner → Retriever → (Executor → Critic) × ≤2`。`rework` 且给了 `new_queries` 先回
+Retriever 补查再重写；`refuse` 走固定 `REFUSAL_MARK`；两轮仍 `rework` 记 `exhausted`——
+带非法引用或生成失败时保守拒答/留空，其余交草稿并把遗留 issues 写进 `alert`。
+每一步都写进 `RunTrace`（`planner / retriever / executor / critic / final` 事件），轨迹落 JSONL，
+CLI、评测、归因共用同一份格式。
+
+实测与归因（2026-12-29，`deepseek-v4.1-flash-1214`，详见 [experiments.md](experiments.md)）：
+同模型单 Agent 对照下多 Agent 目前**没有收益**（引用命中 -11.1 pp、真误拒 +6、token 4.35×），
+主因是 Critic 过度返工（`exhausted` 61/120）；五类归因主轴里检索未召回 27、重排挤落 14、
+拒答偏差 5、引用编造 2、未归类 1（正样本未命中 49 题）。这组数字照实写，不美化。
 
 ### MySQL 数据层
 
@@ -155,7 +188,7 @@ src/
   ingest/     crawl / parse / formats / layout
   retrieval/  bm25 / vector / vector_hnsw / fuse / rerank / rerank_api / rewrite
   generate/   context（拼装）/ answer（评测口径 + 引用校验）/ stream（线上流式）
-  agent/      schema.py / planner.py（step12）；step13 起加 retriever / executor / critic / orchestrator
+  agent/      schema.py / planner.py / retriever.py / executor.py / critic.py / orchestrator.py
   db/         schema.sql / crud.py
 web/index.html                  # 单页前端，原生 JS，没有构建链
 scripts/                        # 入口：search / ask / serve / eval / eval_gen / import_corpus ...
@@ -192,8 +225,8 @@ experiments.md                  # 实验记录
 | step13 | Retriever：多查询检索 + 去重证据池 | 完成 |
 | step14 | Executor + Critic + 返工闭环 + JSONL 轨迹 | 完成 |
 | step15 | CLI `scripts/ask_agent.py` | 完成 |
-| step16 | 120 题对照评测（多 Agent vs 单 Agent 基线） | 脚本完成（离线验收通过）；120 题实测待配额恢复 |
-| step17 | 五类失败归因 + 文档 | 计划 |
+| step16 | 120 题对照评测（多 Agent vs 单 Agent 基线） | 完成（2026-12-29 实测，同模型对照 -11.1 pp，见 experiments.md） |
+| step17 | 五类失败归因 `scripts/attribute_failures.py` + 文档 | 完成 |
 
 改动的红线：不碰 `eval.py` / `eval_gen.py` 的基线口径；改 `context.py` 前先跑 `tmp/prompt_snapshot.py`
 确认 5 条 prompt 的 sha256 不变；引用校验和拒答判定在 `answer.py` 与 `stream.py` 两边同步改。
