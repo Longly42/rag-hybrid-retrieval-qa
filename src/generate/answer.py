@@ -27,7 +27,7 @@ import requests
 from .context import Assembled
 
 # 密钥、端点、模型名的解析只在 rewrite.py 里做一份（那边已经处理了 .env）
-from ..retrieval.rewrite import API_KEY, BASE_URL, MODEL
+from ..retrieval.rewrite import API_KEY, BASE_URL, CHAT_EXTRA, MODEL
 
 MAX_TOKENS = 2000         # 技术问答答案通常 300~600 字；qwen4-max / glm 都会带
                           # 一段思考，推理 token 也吃这个额度，所以留 2000 余量
@@ -99,6 +99,7 @@ def generate(asm: Assembled, model: str = MODEL, temperature: float = TEMPERATUR
                 "messages": [{"role": "user", "content": asm.prompt}],
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                **CHAT_EXTRA,
             },
             timeout=timeout,
         )

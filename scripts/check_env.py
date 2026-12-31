@@ -37,14 +37,10 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
-# 模型下载走镜像，且落在项目内，不污染用户目录的全局 HF 缓存：
-#   - 国内直连 huggingface.co 基本拉不动，hf-mirror 是官方推荐的镜像
-#   - 放 models/ 下面，删项目就等于删干净，也和 .gitignore 里的 models/ 对应
-# 必须在 import sentence_transformers 之前设置 —— huggingface_hub 在 import 时
-# 就把缓存路径读进常量了，之后再改环境变量不生效。
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-os.environ.setdefault("HF_HOME", str(ROOT / "models" / "hf"))
+# 镜像与缓存目录统一在 src/hf.py 设置，必须在 import sentence_transformers 之前导入
+import src.hf  # noqa: E402,F401
 
 PASS, FAIL = "  [PASS]", "  [FAIL]"
 

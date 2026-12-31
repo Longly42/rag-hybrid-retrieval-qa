@@ -12,22 +12,17 @@
 
 from __future__ import annotations #  # 允许在类内使用类名
 
-import argparse #用于命令行选项、参数和子命令解析的模块
-import json     #json模块用于处理JSON数据
-import os        #os模块提供了许多与操作系统交互的功能
-import time      #time模块提供了各种与时间相关的函数
-import sys       #sys模块提供了对Python解释器使用或维护的一些变量的访问
+import argparse
+import json
+import time
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-
-# 必须在 import sentence_transformers 之前设置：huggingface_hub 在 import 时
-# 就把缓存路径读进常量了，之后再改环境变量不生效。
-
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-os.environ.setdefault("HF_HOME", str(ROOT / "models" / "hf"))
+# 镜像与缓存目录统一在 src/hf.py 设置，必须在 import sentence_transformers 之前导入
+import src.hf  # noqa: E402,F401
 
 import numpy as np                                    # noqa: E402
 import torch                                          # noqa: E402

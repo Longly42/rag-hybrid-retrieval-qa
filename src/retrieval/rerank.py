@@ -16,20 +16,17 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import numpy as np
+
+from src import hf as _hf  # noqa: F401，必须在 import sentence_transformers 之前
 
 ROOT = Path(__file__).resolve().parents[2]
 CORPUS_PATH = ROOT / "data" / "corpus.jsonl"
 MODEL_NAME = "BAAI/bge-reranker-base"
 MAX_LENGTH = 512          # 中位 chunk 346 字；34% 超过 500 字，尾部会被截
 BATCH_SIZE = 50           # 正好一次吃完 50 对，实测 47ms（RTX 4060）
-
-# 和 vector.py 同一套：缓存位置不一致会重新下一遍到用户目录。必须在 import 之前设。
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-os.environ.setdefault("HF_HOME", str(ROOT / "models" / "hf"))
 
 def load_texts(corpus_path: Path = CORPUS_PATH, with_title: bool = True) -> dict[str, str]:
     """chunk_id -> 送进重排器的正文。重排要原文，向量表里只有数。

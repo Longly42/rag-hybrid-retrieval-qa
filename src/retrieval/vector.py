@@ -17,21 +17,16 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import numpy as np
+
+from src import hf as _hf  # noqa: F401，必须在 import sentence_transformers 之前
 
 ROOT = Path(__file__).resolve().parents[2]
 EMB_PATH = ROOT / "data" / "index" / "embeddings.npy"
 IDS_PATH = ROOT / "data" / "index" / "chunk_ids.json"
 MODEL_NAME = "BAAI/bge-base-zh-v1.5"
-
-# 模型缓存位置必须和 embed_corpus.py 一致，否则这里会重新下一遍到用户目录。
-# 这套设置现在散在 check_env / embed_corpus / vector 三处，
-# 第 4 步重构时抽到 src/config.py 统一。必须在 import sentence_transformers 之前设。
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-os.environ.setdefault("HF_HOME", str(ROOT / "models" / "hf"))
 
 # bge 官方建议查询加这句指令，对 v1.5 是可选项、提升很小。
 # 默认关着：加了之后 query 和 chunk 就不在同一侧，得单独 A/B，别和别的改动混在一起。

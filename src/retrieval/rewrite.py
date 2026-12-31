@@ -67,6 +67,25 @@ BASE_URL = os.environ.get("LLM_BASE_URL", "https://open.bigmodel.cn/api/paas/v4"
 MODEL = os.environ.get("LLM_MODEL", "glm-5.3-flashx")
 TIMEOUT = 20  # 秒。改写挡在检索前面，超时宁可不改写也不能卡死整条链路
 
+
+def _thinking_field() -> dict:
+    """OpenAI 兼容接口的 enable_thinking 开关，可选，默认不传。
+
+    qwen4-max 不认这个字段，所以默认留空、基线行为不变；换 deepseek-v4.1-flash
+    这类默认带思考链的模型时，在 .env 设 LLM_ENABLE_THINKING=false，
+    生成、流式、Planner、Critic 四处会同时带上它，省 token 也防止思考吃光
+    max_tokens 导致空正文。设为 true 则显式打开。
+    """
+    raw = os.environ.get("LLM_ENABLE_THINKING", "").strip().lower()
+    if raw in ("false", "0", "no"):
+        return {"enable_thinking": False}
+    if raw in ("true", "1", "yes"):
+        return {"enable_thinking": True}
+    return {}
+
+
+CHAT_EXTRA = _thinking_field()
+
 _PROMPT = """你是搜索查询改写器。把用户的中文技术问题改写成 {n} 条适合在技术文档库中检索的查询。
 
 要求：

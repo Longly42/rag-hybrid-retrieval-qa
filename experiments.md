@@ -339,7 +339,9 @@ python scripts\attribute_failures.py --run-dir runs\agent_eval\120 --out-dir run
 python scripts\attribute_failures.py --run-dir runs\agent_eval\single_120_ds1214
 ```
 
-> 注意：2026-12-29 的实测用的是本地未提交的 `enable_thinking: false` 临时改动与 `.env` 里的新 key；
+> 注意：2026-12-29 的实测用的是 `enable_thinking: false` 与 `.env` 里的新 key。
+> 该开关已在 2026-12-31 收尾时转正为 `LLM_ENABLE_THINKING=false`（四处 LLM 请求同步，
+> 默认不传、qwen4-max 基线不变），在 `.env` 加这一行即可复现这组数字；
 > 换回 qwen4-max / 默认思考链时数字不可直接沿用。
 
 附：step16 也用来回答简历里的「引用合法率 0.8650 → 0.9630」——「0.8650」全仓无据（见 PLAN 第 0 节），

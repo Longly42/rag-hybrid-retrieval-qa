@@ -44,7 +44,7 @@ from .answer import (MAX_TOKENS, REFUSAL_HEAD, REFUSAL_MARK, TEMPERATURE,
 from .context import Assembled
 
 # 密钥、端点、模型名的解析只在 rewrite.py 里做一份（那边已经处理了 .env）
-from ..retrieval.rewrite import API_KEY, BASE_URL, MODEL
+from ..retrieval.rewrite import API_KEY, BASE_URL, CHAT_EXTRA, MODEL
 
 # 思考流按字数攒批，不逐字发。
 # 1200 字的思考大约是几百个 delta，逐个推给前端就是几百次 DOM 更新，
@@ -137,6 +137,7 @@ def stream_answer(
                 "temperature": temperature,
                 "max_tokens": max_tokens,
                 "stream": True,
+                **CHAT_EXTRA,
             },
             timeout=timeout,
             stream=True,

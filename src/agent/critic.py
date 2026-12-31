@@ -38,7 +38,7 @@ import requests
 
 from ..generate.answer import Answer
 from ..generate.context import Assembled
-from ..retrieval.rewrite import API_KEY, BASE_URL, MODEL
+from ..retrieval.rewrite import API_KEY, BASE_URL, CHAT_EXTRA, MODEL
 from .schema import (
     VERDICT_PASS,
     VERDICT_REFUSE,
@@ -193,6 +193,7 @@ def _call_llm(
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                **CHAT_EXTRA,
             },
             timeout=timeout,
         )

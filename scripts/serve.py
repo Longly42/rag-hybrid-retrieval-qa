@@ -25,16 +25,19 @@
     塞进 Python 三引号字符串里改一次要重启服务，还会撞上转义和花括号。
     现在每次请求现读文件，改完刷新浏览器就生效。副作用是改了 HTML 不用重启。
 
-一个本文件不解决、但必须知道的风险：
-    生成器是同步的，FastAPI 会把它丢进线程池。同一时刻两个请求会抢同一个
-    向量模型和同一块显存。开发时 --workers 1 无所谓，上线要加信号量或队列。
+并发怎么挡：
+    生成器是同步的，FastAPI 会把它丢进线程池，同一时刻两个请求会抢同一个
+    向量模型和同一块显存。这里用一把信号量把「检索 + 生成」串行化，
+    并发数默认 1，可由 --max-concurrency / RAG_MAX_CONCURRENCY 调。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
 from contextlib import asynccontextmanager
@@ -70,6 +73,23 @@ SSE_HEADERS = {
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
+
+# 前端同源部署（fetch 相对路径），本来不需要跨域。默认只放行本机，
+# 真要放开具体域用 RAG_CORS_ORIGINS（逗号分隔）；配 "*" 才等于全放开。
+def _cors_origins() -> list[str]:
+    raw = os.environ.get("RAG_CORS_ORIGINS", "").strip()
+    return [o.strip() for o in raw.split(",") if o.strip()] or [
+        "http://127.0.0.1:8000", "http://localhost:8000",
+    ]
+
+
+# 信号量在 lifespan 里按 --max-concurrency 建；离线验收不跑 lifespan，
+# 这里给一把默认 1 的兜底，保证直接调生成器也不会抢显存。
+_GEN_SEM_FALLBACK = threading.Semaphore(1)
+
+
+def _gen_sem() -> threading.Semaphore:
+    return getattr(app.state, "gen_sem", None) or _GEN_SEM_FALLBACK
 
 # 指代标记：命中才把上一问拼进检索 query，见下面的 retrieval_query()
 LOOKBACK_MARKS = ("那", "它", "这个", "那个", "上面", "刚才", "前一步", "接着", "还有")
@@ -192,6 +212,7 @@ def retrieval_query(q: str, history: list[dict]) -> str:
 async def lifespan(app: FastAPI):
     ns = SimpleNamespace(mode=MODE, k1=1.5, b=0.75, depth=50, rrf_k=60,
                          rebuild=False, rewrite=0, no_title=False)
+    app.state.gen_sem = threading.Semaphore(max(1, int(os.environ.get("RAG_MAX_CONCURRENCY", "1"))))
     t0 = time.perf_counter()
     rows = load_corpus(CORPUS)
     app.state.store = ChunkStore(CORPUS)
@@ -220,10 +241,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="RAG 文档问答", lifespan=lifespan)
 
-# 本地开发全放开；上线要收紧成具体域，否则任何网页都能借用户浏览器打这个接口
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins(),
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
@@ -276,46 +296,48 @@ def event_lines(q: str, n: int, thinking: bool, history: list[dict] | None = Non
     # 先占住连接，见模块开头「为什么先推一个注释行」
     yield ": connected\n\n"
 
-    retriever = app.state.retriever
-    t_start = time.perf_counter()
-    hits: list = []
-    rq = q
-    done: dict | None = None
-    error: dict | None = None
-    try:
-        rq = retrieval_query(q, history or [])
-        hits = retriever.search(rq, max(n, 5))
-        # builder 很轻（只持有 store 引用），按请求新建才能支持运行时改 n
-        asm = ContextBuilder(app.state.store, n=n).build(q, hits, history=history)
-    except Exception as e:
-        # 检索阶段出错时 stream_answer 还没启动，得在这里自己造 error 事件
-        error = {"stage": "retrieve", "message": f"{type(e).__name__}: {e}",
-                 "partial": "", "interrupted": None, "thinking_chars": 0,
-                 "finish_reason": None, "t_ms": 0.0}
-        yield Event("error", error).sse()
-        persist_turn(pid, q, rq, n, hits, None, error, 0.0,
-                     (time.perf_counter() - t_start) * 1000)
-        return
+    # 检索和生成都要碰同一份向量模型/显存，用信号量串行化（并发数见 lifespan）
+    with _gen_sem():
+        retriever = app.state.retriever
+        t_start = time.perf_counter()
+        hits: list = []
+        rq = q
+        done: dict | None = None
+        error: dict | None = None
+        try:
+            rq = retrieval_query(q, history or [])
+            hits = retriever.search(rq, max(n, 5))
+            # builder 很轻（只持有 store 引用），按请求新建才能支持运行时改 n
+            asm = ContextBuilder(app.state.store, n=n).build(q, hits, history=history)
+        except Exception as e:
+            # 检索阶段出错时 stream_answer 还没启动，得在这里自己造 error 事件
+            error = {"stage": "retrieve", "message": f"{type(e).__name__}: {e}",
+                     "partial": "", "interrupted": None, "thinking_chars": 0,
+                     "finish_reason": None, "t_ms": 0.0}
+            yield Event("error", error).sse()
+            persist_turn(pid, q, rq, n, hits, None, error, 0.0,
+                         (time.perf_counter() - t_start) * 1000)
+            return
 
-    retrieve_ms = (time.perf_counter() - t_start) * 1000
+        retrieve_ms = (time.perf_counter() - t_start) * 1000
 
-    # 检索 query 和原问题不一样时告诉前端一声，方便排查「为什么召回的是这几条」
-    if rq != q:
-        yield Event("meta", {"retrieval_query": rq,
-                             "note": "短问题含指代，已拼接上一问做检索"}).sse()
+        # 检索 query 和原问题不一样时告诉前端一声，方便排查「为什么召回的是这几条」
+        if rq != q:
+            yield Event("meta", {"retrieval_query": rq,
+                                 "note": "短问题含指代，已拼接上一问做检索"}).sse()
 
-    try:
-        for ev in stream_answer(asm, emit_thinking=thinking):
-            if ev.kind == "done":
-                done = ev.as_dict()
-            elif ev.kind == "error":
-                error = ev.as_dict()
-            yield ev.sse()
-    finally:
-        # 客户端中途断开时 GeneratorExit 会从 yield 处抛出。放外面会让这一轮
-        # 问答的日志凭空消失；放 finally 里即使答案不完整，痕迹也留得住。
-        persist_turn(pid, q, rq, n, hits, done, error, retrieve_ms,
-                     (time.perf_counter() - t_start) * 1000)
+        try:
+            for ev in stream_answer(asm, emit_thinking=thinking):
+                if ev.kind == "done":
+                    done = ev.as_dict()
+                elif ev.kind == "error":
+                    error = ev.as_dict()
+                yield ev.sse()
+        finally:
+            # 客户端中途断开时 GeneratorExit 会从 yield 处抛出。放外面会让这一轮
+            # 问答的日志凭空消失；放 finally 里即使答案不完整，痕迹也留得住。
+            persist_turn(pid, q, rq, n, hits, done, error, retrieve_ms,
+                         (time.perf_counter() - t_start) * 1000)
 
 
 # ---------------- 多 Agent 模式（step18） ----------------
@@ -365,11 +387,13 @@ def agent_event_lines(question: str, *, history: list[dict] | None = None,
 
     def worker() -> None:
         try:
-            orchestrator.run(
-                question,
-                history=history,
-                on_event=lambda ev: box.put(("event", dict(ev))),
-            )
+            # 和单 Agent 共用同一把信号量，多路检索也碰向量模型/显存
+            with _gen_sem():
+                orchestrator.run(
+                    question,
+                    history=history,
+                    on_event=lambda ev: box.put(("event", dict(ev))),
+                )
         except Exception as exc:  # 链路异常不能让连接挂死：折成 error 事件后结束
             box.put(("error", exc))
         finally:
@@ -545,8 +569,11 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--mode", default="rrf_rerank",
                     choices=("bm25", "vector", "rrf", "rrf_rerank", "rrf_rerank_api"))
+    ap.add_argument("--max-concurrency", type=int, default=1,
+                    help="同时跑几路检索+生成，默认 1，防止抢同一块显存")
     args = ap.parse_args()
 
     MODE = args.mode
+    os.environ["RAG_MAX_CONCURRENCY"] = str(max(1, args.max_concurrency))
     print(f"[serve] http://{args.host}:{args.port}  （模式 {MODE}）", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

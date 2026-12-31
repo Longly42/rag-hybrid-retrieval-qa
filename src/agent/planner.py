@@ -35,7 +35,7 @@ from typing import Callable
 
 import requests
 
-from ..retrieval.rewrite import API_KEY, BASE_URL, MODEL
+from ..retrieval.rewrite import API_KEY, BASE_URL, CHAT_EXTRA, MODEL
 from .schema import Plan
 
 MAX_QUERIES = 4              # 每条检索式都是一次完整检索（含重排），再多成本压不住
@@ -181,6 +181,7 @@ def _call_llm(
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                **CHAT_EXTRA,
             },
             timeout=timeout,
         )
